@@ -1,2 +1,84 @@
-# youraccountbook
-个人记账软件
+# 只为你记账（youraccountbook）
+
+个人记账软件，包含 **Windows 桌面端**（Go + Wails v2 + SQLite）与 **Android 移动端**（原生 Java + WebView + SQLite），两端支持局域网配对同步。当前正式版本：**2.1.1**。
+
+## 功能特性
+
+- **明细账本**：支出 / 收入 / 转账登记，分类、渠道、备注关键词与年月筛选，记录编辑与删除。
+- **资产台账与流水**：资产账户余额管理、变动自动记流水、手动调整余额；支持账户间转账与信用卡 / 花呗等负债还款（本金不进明细，手续费记支出）。
+- **账户管理**：平台账号、网址、密码、备注登记。
+- **统计报表**：月报 / 年报，支出、收入、结余汇总；「收支渠道统计 / 收支分类统计」两个 Tab 与环形图。
+- **数据与导出**：数据本地 SQLite 存储；明细导出 Excel 工作簿（六个工作表）；支持从 `.db` 备份恢复（恢复前自动备份当前库）。
+- **AI 记账 / AI 助手**：兼容 OpenAI 接口的 AI 记账解析与工具调用（后端接口与配置保留）。
+- **离线软件授权**：Ed25519 授权码 + 本机机器码校验，支持有效期与永久授权；未授权时仅「账户管理」「设置」可用。
+- **移动端同步**：PC 端开启同步后在局域网 `8765` 端口提供同步服务，6 位配对码每 5 分钟自动刷新，支持设备有效期管理与断开连接。
+
+## 仓库结构
+
+```
+youraccountbook/
+├── pc-app/          # Windows 桌面端（Go + Wails v2 + SQLite）
+│   ├── frontend/    # 页面静态资源（index.html / css / js）
+│   ├── internal/    # config / database / models / service / api / licensing
+│   ├── build.ps1    # PC 端打包脚本（debug / release）
+│   └── wails.json   # 版本号唯一来源 info.productVersion
+├── mobile-app/      # Android 移动端（Java + WebView + SQLite）
+│   ├── app/src/main/java/com/xiaoxiao/accountbook/
+│   ├── app/src/main/assets/www/
+│   └── build-apk.ps1
+├── assets/          # 公共素材
+└── README.md
+```
+
+## 下载（GitHub Releases）
+
+最新正式版：<https://github.com/g-websites/youraccountbook/releases>
+
+| 端 | 文件 | 说明 |
+|---|---|---|
+| Windows | `youraccountbook-release-2.1.1.exe` | 绿色便携，数据在 exe 同级 `config/`、`logs/`、`data/` |
+| Android | `youraccountbook-release-2.1.1.apk` | 正式证书签名，支持覆盖升级；Android 8.0+（API 26+） |
+
+PC 端需要 Windows 10+ 与 WebView2 Runtime（Win10/11 通常已自带）。
+
+## 构建
+
+### PC 端
+
+依赖：Go 1.24+、wails CLI v2.12.0、WebView2 Runtime；无需 gcc、Node/npm。
+
+```powershell
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
+
+cd pc-app
+go build ./...          # 编译
+go test ./...           # 测试
+.\build.ps1             # 开发版：只为你记账-debug-<版本>.exe
+.\build.ps1 -Bump       # 版本号末位 +1 后构建
+.\build.ps1 -Channel release   # 正式版：只为你记账-release-<版本>.exe（需明确发行指令）
+```
+
+产物位于 `pc-app/build/bin/`。
+
+### Android 端
+
+依赖：Android SDK（`platforms/android-34`、`build-tools/34.0.0`，默认 `D:\Android\sdk`）、JDK 17+（或 JDK 8 编译 + JDK 21 打包）。无需 Gradle。
+
+```powershell
+cd mobile-app
+pwsh -File .\build-apk.ps1                 # 调试包：dist\只为你记账-debug-<版本>.apk
+pwsh -File .\build-apk.ps1 -Channel release  # 正式包：dist\只为你记账-release-<版本>.apk
+```
+
+正式包签名配置按顺序查找：环境变量 `ACCOUNTBOOK_KEYSTORE_PROPERTIES` → `mobile-app\keystore.properties` → `D:\psoftware\keystoreManager\data\youraccountbook\keystore.properties`，后续版本必须使用同一证书。
+
+### 版本与发布规范
+
+- 版本号唯一来源为 `pc-app/wails.json` 的 `info.productVersion`，Android 端默认读取同一版本号。
+- 开发迭代仅递增末位数字（如 `2.1.0` → `2.1.1`）；正式版仅在明确发行指令后构建。
+- GitHub Release 上传时将产物重命名为 `youraccountbook-release-<版本>.exe` 与 `youraccountbook-release-<版本>.apk`。
+
+## 文档
+
+- PC 端说明：[pc-app/README.md](pc-app/README.md)
+- Android 端说明：[mobile-app/README.md](mobile-app/README.md)
