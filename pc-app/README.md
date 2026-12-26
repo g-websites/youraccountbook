@@ -12,7 +12,7 @@
 | 业务层 | `internal/service`：交易、资产、账户备忘、计划、配置、统计、转账/还款、导出、恢复、同步、AI 记账 / AI 助手、离线授权 |
 | 数据层 | 纯 Go 驱动 `modernc.org/sqlite`（免 CGO / 免 gcc），单连接串行写入；`InitSchema` 负责建表、增量补列与 `sync_log` 迁移 |
 | Excel 导出 | `github.com/xuri/excelize/v2` |
-| 离线授权 | `internal/licensing`：Ed25519 验签、机器码（主板 / 硬盘序列号 + 软件标识 SHA-256） |
+| 离线授权 | `internal/licensing`：Ed25519 验签、机器码（主板 / 硬盘序列号 + 软件标识 SHA-256，读不到时用空字符串占位） |
 
 调用链：`app.js` 的 `api(method, url, body)` → Wails 绑定 `App.Api` → `api.Server.Call` → `service` → SQLite。错误以 `detail` 原文返回给前端 toast。
 
@@ -67,7 +67,8 @@ pc-app/
 
 ## 4. 离线软件授权
 
-- 软件标识固定为 `youraccountbook（只为你记账）`，机器码由主板 / 硬盘序列号 + 软件标识按 SHA-256 生成。
+- 软件标识固定为 `youraccountbook（只为你记账）`。机器码输出 `XXXX-XXXX-XXXX-XXXX` 16 位：由主板序列号（占位符时退 BIOS 序列号，仍不可用则为空字符串）+ 第一个非 Removable 盘序列号（不可用则为空字符串）+ 软件标识，按 `OFY-MACHINE-V1` 域前缀做 SHA-256。序列号读不到时不再报错，以空字符串占位参与计算（这类机器会共享同一个机器码）。
+- 2.1.2 修复：主板/BIOS、硬盘序列号读取失败或为占位符时，不再向前端返回错误，改为空字符串占位继续生成机器码；原先能正常生成机器码的电脑结果与此前完全一致（`core_test.go` 的 `TestMachineCodeLegacyGolden` 已固化旧算法基准值）。
 - 授权码为 Ed25519 签名：`base64(软件标识|签发时间戳|有效期时间戳|机器码|签名)`，公钥编译进 exe（`internal/licensing/public.pem`），私钥仅在外部「授权码生成工具」中保管。
 - 接口：`GET /api/license` 读取授权状态；`POST /api/license/verify` 校验并保存授权码到 `app_settings.license_code`，重启有效。
 - 自助授权入口：前往 `https://pdshow.cn` →「软件工具授权」→「演示环境」；提示仅在未授权或授权过期时显示，验证通过后自动隐藏。

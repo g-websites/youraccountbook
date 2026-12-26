@@ -53,7 +53,8 @@ func newLicenseInfo() LicenseInfo {
 	}
 }
 
-// licenseMachine 生成当前机器的机器码（主板/硬盘序列号 + 软件标识 youraccountbook）。
+// licenseMachine 生成当前机器的机器码（主板/BIOS 序列号 + 硬盘序列号 + 软件标识 youraccountbook；
+// 序列号读不到时以空字符串占位参与计算，不报错）。
 func (s *Service) licenseMachine() (string, licensing.HardwareSerials, error) {
 	s.licMu.Lock()
 	defer s.licMu.Unlock()

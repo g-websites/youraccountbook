@@ -7,7 +7,8 @@
 //	  - 软件标识：小写英文/数字，比如 onlyforyou
 //	  - 签发时间戳：授权码生成那一刻的 Unix 秒（十进制数字），也就是这份授权的「授权开始时间」，由私钥签名保护
 //	  - 有效期时间戳：到期时刻的 Unix 秒（十进制数字）；「永久」记为 PermanentExpiry
-//	  - 机器码：XXXX-XXXX-XXXX-XXXX（16 位，由主板序列号 + 硬盘序列号 + 软件标识算出）
+//	  - 机器码：XXXX-XXXX-XXXX-XXXX（16 位，由主板序列号 + 硬盘序列号 + 软件标识算出；
+//	    序列号读不到时用空字符串占位参与计算，不报错）
 //	  - 签名：Ed25519 签名（64 字节原始字节，直接接在第四个 | 后面），
 //	    被签名的原文是前面四段：软件标识|签发时间戳|有效期时间戳|机器码
 //
@@ -160,6 +161,7 @@ func normPart(s string) string {
 
 // MachineCode 根据「主板序列号 + 硬盘序列号 + 软件标识」算机器码。
 // 同样三个输入永远得到同一个机器码；换了硬盘、主板，或者把授权给另一个软件，机器码都会变。
+// 序列号读不到时调用方传空字符串参与计算（不报错，这类机器共享同一个机器码）。
 func MachineCode(mainboard, disk, softwareID string) string {
 	key := "OFY-MACHINE-V1|" + normPart(mainboard) + "|" + normPart(disk) + "|" + strings.ToLower(strings.TrimSpace(softwareID))
 	sum := sha256.Sum256([]byte(key))
