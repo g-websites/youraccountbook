@@ -68,7 +68,7 @@ pc-app/
 ## 4. 离线软件授权
 
 - 软件标识固定为 `youraccountbook（只为你记账）`。机器码输出 `XXXX-XXXX-XXXX-XXXX` 16 位：由主板序列号（占位符时退 BIOS 序列号，仍不可用则为空字符串）+ 第一个非 Removable 盘序列号（不可用则为空字符串）+ 软件标识，按 `OFY-MACHINE-V1` 域前缀做 SHA-256。序列号读不到时不再报错，以空字符串占位参与计算（这类机器会共享同一个机器码）。
-- 2.1.2 修复：主板/BIOS、硬盘序列号读取失败或为占位符时，不再向前端返回错误，改为空字符串占位继续生成机器码；原先能正常生成机器码的电脑结果与此前完全一致（`core_test.go` 的 `TestMachineCodeLegacyGolden` 已固化旧算法基准值）。
+- 修复：主板/BIOS、硬盘序列号读取失败或为占位符时，不再向前端返回错误，改为空字符串占位继续生成机器码；原先能正常生成机器码的电脑结果与此前完全一致（`core_test.go` 的 `TestMachineCodeLegacyGolden` 已固化旧算法基准值）。
 - 授权码为 Ed25519 签名：`base64(软件标识|签发时间戳|有效期时间戳|机器码|签名)`，公钥编译进 exe（`internal/licensing/public.pem`），私钥仅在外部「授权码生成工具」中保管。
 - 接口：`GET /api/license` 读取授权状态；`POST /api/license/verify` 校验并保存授权码到 `app_settings.license_code`，重启有效。
 - 自助授权入口：前往 `https://pdshow.cn` →「软件工具授权」→「演示环境」；提示仅在未授权或授权过期时显示，验证通过后自动隐藏。
