@@ -12,7 +12,7 @@
   "info": {
     "companyName": "小小软件藏宝阁",
     "productName": "只为你记账",
-    "productVersion": "2.1.1",
+    "productVersion": "2.1.2",
     "copyright": "Copyright © 2026",
     "comments": "只为你记账2.0 PC端（Go + Wails + SQLite）"
   }

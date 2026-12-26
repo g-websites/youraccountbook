@@ -1,6 +1,6 @@
 # 只为你记账（youraccountbook）
 
-个人记账软件，包含 **Windows 桌面端**（Go + Wails v2 + SQLite）与 **Android 移动端**（原生 Java + WebView + SQLite），两端支持局域网配对同步。当前正式版本：**2.1.1**。
+个人记账软件，包含 **Windows 桌面端**（Go + Wails v2 + SQLite）与 **Android 移动端**（原生 Java + WebView + SQLite），两端支持局域网配对同步。当前正式版本：**2.1.2**。
 
 ## 功能特性
 
@@ -36,8 +36,8 @@ youraccountbook/
 
 | 端 | 文件 | 说明 |
 |---|---|---|
-| Windows | `youraccountbook-release-2.1.1.exe` | 绿色便携，数据在 exe 同级 `config/`、`logs/`、`data/` |
-| Android | `youraccountbook-release-2.1.1.apk` | 正式证书签名，支持覆盖升级；Android 8.0+（API 26+） |
+| Windows | `youraccountbook-release-2.1.2.exe` | 绿色便携，数据在 exe 同级 `config/`、`logs/`、`data/` |
+| Android | `youraccountbook-release-2.1.2.apk` | 正式证书签名，支持覆盖升级；Android 8.0+（API 26+） |
 
 PC 端需要 Windows 10+ 与 WebView2 Runtime（Win10/11 通常已自带）。
 
