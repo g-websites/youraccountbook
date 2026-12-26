@@ -5,7 +5,6 @@ package licensing
 import (
 	"bytes"
 	"context"
-	"errors"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -60,7 +59,7 @@ Write-Output ('DISK=' + $disk)
 
 // ReadHardwareSerials 读主板序列号、硬盘序列号（Windows：PowerShell 调 CIM / WMI）。
 // 主板序列号是占位符（很多品牌机写 To be filled by O.E.M.）时改用 BIOS 序列号；
-// 硬盘序列号读不到就没法生成稳定的机器码，直接返回错误。
+// 读不到 / 占位符的序列号统一置为空字符串参与机器码计算，不再报错（这类机器会共享同一个机器码）。
 func ReadHardwareSerials() (HardwareSerials, error) {
 	var out HardwareSerials
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -71,7 +70,8 @@ func ReadHardwareSerials() (HardwareSerials, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return out, errors.New("读取本机硬件序列号失败：" + err.Error())
+		out.Note = "读取本机硬件序列号失败（" + err.Error() + "），使用空占位生成机器码"
+		return out, nil
 	}
 	for _, line := range strings.Split(strings.ReplaceAll(stdout.String(), "\r", ""), "\n") {
 		switch {
@@ -83,21 +83,24 @@ func ReadHardwareSerials() (HardwareSerials, error) {
 			out.Disk = cleanSerial(line[5:])
 		}
 	}
+	var notes []string
 	out.Mainboard = out.RawBoard
 	if isPlaceholderSerial(out.Mainboard) {
 		if !isPlaceholderSerial(out.BIOS) {
 			out.Mainboard = out.BIOS
 			if out.RawBoard != "" {
-				out.Note = "主板序列号是厂商占位符「" + out.RawBoard + "」，改用 BIOS 序列号"
+				notes = append(notes, "主板序列号是厂商占位符「"+out.RawBoard+"」，改用 BIOS 序列号")
 			} else {
-				out.Note = "读不到主板序列号，改用 BIOS 序列号"
+				notes = append(notes, "读不到主板序列号，改用 BIOS 序列号")
 			}
 		} else {
-			return out, errors.New("读不到主板序列号（Win32_BaseBoard 和 Win32_BIOS 都是空的或占位符），没法生成机器码")
+			out.Mainboard = ""
+			notes = append(notes, "读不到可用的主板/BIOS 序列号，已用空字符串占位参与机器码计算")
 		}
 	}
 	if out.Disk == "" {
-		return out, errors.New("读不到硬盘序列号，没法生成机器码")
+		notes = append(notes, "读不到硬盘序列号，已用空字符串占位参与机器码计算")
 	}
+	out.Note = strings.Join(notes, "；")
 	return out, nil
 }

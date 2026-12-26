@@ -393,3 +393,36 @@ func TestKeyPEMRoundTrip(t *testing.T) {
 		t.Fatal("私钥和公钥不是一对")
 	}
 }
+
+func TestMachineCodeEmptyPlaceholder(t *testing.T) {
+	// 读不到的序列号用空字符串占位，照样能生成合法机器码
+	code := MachineCode("", "", "youraccountbook")
+	if !machineRe.MatchString(code) {
+		t.Fatalf("空占位也应生成合法机器码：%q", code)
+	}
+	if code != MachineCode("  ", "", " youraccountbook ") {
+		t.Fatalf("空占位与首尾空白应归一化一致：%q", code)
+	}
+	if code == MachineCode("", "DISK-SN-001", "youraccountbook") {
+		t.Fatal("硬盘序列号有效时机器码应与全空不同")
+	}
+}
+
+// 旧版算法固化的机器码基准值：确保老输入永远得到同一机器码（升级不得改变）。
+func TestMachineCodeLegacyGolden(t *testing.T) {
+	cases := []struct {
+		mainboard, disk, want string
+	}{
+		{"BBKT65225S001285", "YMA1512JA22023044B", "MB7E-UHFB-2KJ6-RURZ"},
+		{"MB123", "DISK456", "SNFL-3L2D-N9KP-W69T"},
+		{"To be filled by O.E.M.", "WD-WCC1234567", "WSV2-VEBC-ZEA3-W266"},
+		{"", "YMA1512JA22023044B", "6REB-HHHF-B82L-KVRQ"},
+		{"MB123", "", "32US-VXUM-T2NM-3S7K"},
+		{"", "", "G9JJ-97C5-9BAQ-ZQ7L"},
+	}
+	for _, c := range cases {
+		if got := MachineCode(c.mainboard, c.disk, "youraccountbook"); got != c.want {
+			t.Fatalf("MachineCode(%q,%q) = %q，旧版基准值应为 %q", c.mainboard, c.disk, got, c.want)
+		}
+	}
+}

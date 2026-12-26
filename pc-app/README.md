@@ -1,6 +1,6 @@
 # 只为你记账 · PC 端（pc-app）
 
-用 **Go + Wails v2 + SQLite** 实现的 Windows 桌面端应用，当前版本 **2.1.1**。前端与接口口径由 1.0（Python / FastAPI / pywebview）迁移而来，业务数据结构保持一致，可继续打开旧版 `account.db`。
+用 **Go + Wails v2 + SQLite** 实现的 Windows 桌面端应用，当前版本 **2.1.2**。前端与接口口径由 1.0（Python / FastAPI / pywebview）迁移而来，业务数据结构保持一致，可继续打开旧版 `account.db`。
 
 ## 1. 技术栈与架构
 
@@ -12,7 +12,7 @@
 | 业务层 | `internal/service`：交易、资产、账户备忘、计划、配置、统计、转账/还款、导出、恢复、同步、AI 记账 / AI 助手、离线授权 |
 | 数据层 | 纯 Go 驱动 `modernc.org/sqlite`（免 CGO / 免 gcc），单连接串行写入；`InitSchema` 负责建表、增量补列与 `sync_log` 迁移 |
 | Excel 导出 | `github.com/xuri/excelize/v2` |
-| 离线授权 | `internal/licensing`：Ed25519 验签、机器码（主板 / 硬盘序列号 + 软件标识 SHA-256） |
+| 离线授权 | `internal/licensing`：Ed25519 验签、机器码（主板 / 硬盘序列号 + 软件标识 SHA-256，读不到时用空字符串占位） |
 
 调用链：`app.js` 的 `api(method, url, body)` → Wails 绑定 `App.Api` → `api.Server.Call` → `service` → SQLite。错误以 `detail` 原文返回给前端 toast。
 
@@ -27,7 +27,7 @@ pc-app/
 ├── build.ps1              # 打包脚本（debug / release 通道与版本号管理）
 ├── build/                 # 图标与构建产物 build/bin/只为你记账-<channel>-<version>.exe
 ├── frontend/
-│   ├── index.html         # 主页面（版本标签 v2.1.1，app.js 以 ES Module 加载）
+│   ├── index.html         # 主页面（版本标签 v2.1.2，app.js 以 ES Module 加载）
 │   ├── static/            # CSS / JS / 图标
 │   └── wailsjs/           # wails build 生成的绑定与 runtime
 └── internal/
@@ -67,7 +67,8 @@ pc-app/
 
 ## 4. 离线软件授权
 
-- 软件标识固定为 `youraccountbook（只为你记账）`，机器码由主板 / 硬盘序列号 + 软件标识按 SHA-256 生成。
+- 软件标识固定为 `youraccountbook（只为你记账）`。机器码输出 `XXXX-XXXX-XXXX-XXXX` 16 位：由主板序列号（占位符时退 BIOS 序列号，仍不可用则为空字符串）+ 第一个非 Removable 盘序列号（不可用则为空字符串）+ 软件标识，按 `OFY-MACHINE-V1` 域前缀做 SHA-256。序列号读不到时不再报错，以空字符串占位参与计算（这类机器会共享同一个机器码）。
+- 修复：主板/BIOS、硬盘序列号读取失败或为占位符时，不再向前端返回错误，改为空字符串占位继续生成机器码；原先能正常生成机器码的电脑结果与此前完全一致（`core_test.go` 的 `TestMachineCodeLegacyGolden` 已固化旧算法基准值）。
 - 授权码为 Ed25519 签名：`base64(软件标识|签发时间戳|有效期时间戳|机器码|签名)`，公钥编译进 exe（`internal/licensing/public.pem`），私钥仅在外部「授权码生成工具」中保管。
 - 接口：`GET /api/license` 读取授权状态；`POST /api/license/verify` 校验并保存授权码到 `app_settings.license_code`，重启有效。
 - 自助授权入口：前往 `https://pdshow.cn` →「软件工具授权」→「演示环境」；提示仅在未授权或授权过期时显示，验证通过后自动隐藏。
@@ -95,7 +96,7 @@ wails build             # 生成绑定、嵌入前端并打包（产物 build\bi
 
 # 推荐：使用打包脚本（禁止 wails build -clean，会清空 build\bin 下的运行期数据）
 .\build.ps1             # 开发版本：只为你记账-debug-<版本>.exe
-.\build.ps1 -Bump       # 开发迭代：版本号末位 +1（2.1.0 -> 2.1.1），同步 wails.json 与 index.html 后构建
+.\build.ps1 -Bump       # 开发迭代：版本号末位 +1（2.1.1 -> 2.1.2），同步 wails.json 与 index.html 后构建
 ```
 
 ### 打包版本规范
@@ -105,7 +106,7 @@ wails build             # 生成绑定、嵌入前端并打包（产物 build\bi
 | 开发版本（默认） | `.\build.ps1` / `.\build.ps1 -Bump` | `只为你记账-debug-<版本>.exe` | 开发阶段每次迭代只升级版本号最后一位数字 |
 | 发行版本 | `.\build.ps1 -Channel release`（**仅在明确发行指令后执行**） | `只为你记账-release-<版本>.exe` | 沿用开发验收通过的最后一个版本号，release 不允许 `-Bump` |
 
-版本号唯一来源为 `wails.json` 的 `info.productVersion`，`-Bump` 时脚本会同步更新 `frontend/index.html` 的版本标签和 `app.js?v=` 缓存参数；当前版本为 **2.1.1**，本地发行产物为 `build\bin\只为你记账-release-2.1.1.exe`，GitHub Release 上传时重命名为 `youraccountbook-release-2.1.1.exe`。
+版本号唯一来源为 `wails.json` 的 `info.productVersion`，`-Bump` 时脚本会同步更新 `frontend/index.html` 的版本标签和 `app.js?v=` 缓存参数；当前版本为 **2.1.2**，本地发行产物为 `build\bin\只为你记账-release-2.1.2.exe`，GitHub Release 上传时重命名为 `youraccountbook-release-2.1.2.exe`。
 
 测试覆盖（`internal/api/*_test.go`、`internal/service/*_test.go`、`internal/licensing/core_test.go`）：交易 / 资产 / 配置 / 统计 / 恢复 / 账户 / 计划 / 转账、导出工作簿结构、同步联调与鉴权、AI 记账与助手 mock 全链路、旧 `sync_log` 迁移、授权码与机器码校验等；测试均使用临时目录隔离，不会触碰真实 `account.db`。
 
@@ -114,7 +115,7 @@ wails build             # 生成绑定、嵌入前端并打包（产物 build\bi
 ```powershell
 # 用隔离目录试运行（不会修改真实数据）
 $env:ACCOUNTBOOK_DATA_DIR = "$env:TEMP\zwnjz-smoke"
-.\build\bin\只为你记账-release-2.1.1.exe
+.\build\bin\只为你记账-release-2.1.2.exe
 ```
 
 ## 6. 移动端同步说明

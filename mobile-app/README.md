@@ -1,6 +1,6 @@
 # 只为你记账 · Android 移动端（mobile-app）
 
-原生 Java + WebView + SQLite 实现的 Android 应用（无 Gradle / AndroidX 依赖，可离线工具链构建），当前版本 **2.1.1**。仅包含：**资产台账、资产流水、明细账本、统计报表、业务配置**，并在「设置」内连接 PC 端配对同步。
+原生 Java + WebView + SQLite 实现的 Android 应用（无 Gradle / AndroidX 依赖，可离线工具链构建），当前版本 **2.1.2**。仅包含：**资产台账、资产流水、明细账本、统计报表、业务配置**，并在「设置」内连接 PC 端配对同步。
 
 ## 功能
 
@@ -46,8 +46,8 @@ mobile-app/
 
 ```powershell
 cd mobile-app
-.\build-apk.ps1                 # 默认版本自动读取 pc-app/wails.json 的 productVersion（与 PC 端一致，当前 2.1.1）
-.\build-apk.ps1 -Version 2.1.1  # 一般无需手动指定：升级 PC 版本后重新执行脚本即可同步
+.\build-apk.ps1                 # 默认版本自动读取 pc-app/wails.json 的 productVersion（与 PC 端一致，当前 2.1.2）
+.\build-apk.ps1 -Version 2.1.2  # 一般无需手动指定：升级 PC 版本后重新执行脚本即可同步
 ```
 
 依赖：Android SDK `D:\Android\sdk`（`platforms/android-34`、`build-tools/34.0.0`）、JDK 17+（本机使用 `D:\software\java\java17`；脚本也兼容 `D:\newsoft\java8` + `D:\newsoft\jdk-21.0.12.1` 组合）、调试签名 `%USERPROFILE%\.android\debug.keystore`（脚本会自动生成）。脚本输出 `dist\只为你记账-<channel>-<版本>.apk`。
@@ -55,7 +55,7 @@ cd mobile-app
 安装到模拟器 / 真机：
 
 ```powershell
-& "D:\Android\sdk\platform-tools\adb.exe" -s emulator-5554 install -r "dist\只为你记账-release-2.1.1.apk"
+& "D:\Android\sdk\platform-tools\adb.exe" -s emulator-5554 install -r "dist\只为你记账-release-2.1.2.apk"
 & "D:\Android\sdk\platform-tools\adb.exe" -s emulator-5554 shell am start -n com.xiaoxiao.accountbook/.MainActivity
 ```
 
@@ -76,7 +76,7 @@ cd mobile-app
 
 ## 版本规范
 
-- 版本号与 PC 端保持一致：`build-apk.ps1` 默认读取 `../pc-app/wails.json` 的 `info.productVersion`，APK 文件名、`versionName`、`versionCode`（2.1.1 → 20101）以及 App 内「关于 → 版本」同步更新；升级 PC 版本后直接重新执行脚本即可。
+- 版本号与 PC 端保持一致：`build-apk.ps1` 默认读取 `../pc-app/wails.json` 的 `info.productVersion`，APK 文件名、`versionName`、`versionCode`（2.1.2 → 20102）以及 App 内「关于 → 版本」同步更新；升级 PC 版本后直接重新执行脚本即可。
 - 开发版本：`只为你记账-debug-<版本>.apk`，开发阶段只递增最后一位数字。
 - 发行版本：`只为你记账-release-<版本>.apk`，仅在明确发行指令后生成。
 
@@ -84,7 +84,7 @@ cd mobile-app
 
 - 调试包：`pwsh -File build-apk.ps1` → `dist\只为你记账-debug-<版本>.apk`（debug.keystore 签名）。
 - 正式版：`pwsh -File build-apk.ps1 -Channel release` → `dist\只为你记账-release-<版本>.apk`，沿用 `pc-app\wails.json` 的版本号，使用 `D:\psoftware\keystoreManager\data\youraccountbook\keystore\accountbook-release.jks` 正式签名（配置见同目录 `keystore.properties`；脚本依次查找 `ACCOUNTBOOK_KEYSTORE_PROPERTIES` 环境变量、`mobile-app\keystore.properties`、该管理器目录。后续升级包必须使用同一签名）。
-- 当前正式版 2.1.1 本地产物为 `dist\只为你记账-release-2.1.1.apk`，GitHub Release 上传时重命名为 `youraccountbook-release-2.1.1.apk`。
+- 当前正式版 2.1.2 本地产物为 `dist\只为你记账-release-2.1.2.apk`，GitHub Release 上传时重命名为 `youraccountbook-release-2.1.2.apk`。
 - 只有收到明确的发行指令后才允许打正式版。
 
 ## 相关入口
