@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+<title>只为你记账</title>
+<link rel="stylesheet" href="style.css?v=__APP_VERSION__" />
+</head>
+<body>
+<div class="app-shell">
+
+  <main id="mainScroll">
+    <!-- 资产台账（合并资产流水：点击账户进入流水明细） -->
+    <section class="page active" id="assetsPage">
+      <div id="assetOverview">
+        <div class="summary-card">
+          <span>总资产</span>
+          <strong id="assetTotal">¥0.00</strong>
+          <small id="assetCount">0 个账户</small>
+        </div>
+        <div class="section-head">
+          <h2>资产账户</h2>
+          <button class="primary-btn small" id="addAssetBtn" type="button">＋ 新增账户</button>
+        </div>
+        <div id="assetList" class="asset-list"></div>
+      </div>
+      <div id="assetFlowView" style="display:none">
+        <button class="back-btn" id="flowBackBtn" type="button">← 返回资产账户</button>
+        <div class="summary-card compact">
+          <div class="summary-row"><span id="flowAssetName">—</span><small id="flowKind">—</small></div>
+          <strong id="flowBalance">¥0.00</strong>
+        </div>
+        <div class="section-head">
+          <h2>资产流水</h2>
+          <span class="count-text" id="flowCount"></span>
+        </div>
+        <div id="flowList" class="flow-list"></div>
+      </div>
+    </section>
+
+    <!-- 明细账本 -->
+    <section class="page" id="ledgerPage">
+      <div class="filter-row ledger-search-row">
+        <div class="search-box"><span>⌕</span><input id="searchInput" placeholder="搜索备注 / 分类 / 渠道" /></div>
+        <button class="filter-btn" id="openFilterBtn" type="button">更多筛选<span class="filter-count" id="filterCount" style="display:none">0</span></button>
+      </div>
+      <div class="ledger-summary" id="ledgerSummary"></div>
+      <div id="ledgerList" class="ledger-list"></div>
+    </section>
+
+    <!-- 统计报表 -->
+    <section class="page" id="statsPage">
+      <div class="filter-row stats-toolbar">
+        <div class="segmented" id="periodTabs">
+          <button class="active" data-period="month" type="button">月报</button>
+          <button data-period="year" type="button">年报</button>
+        </div>
+        <select id="statsDate"></select>
+      </div>
+      <div class="summary-grid">
+        <div class="mini-card expense"><span>支出</span><strong id="statExpense">¥0.00</strong></div>
+        <div class="mini-card income"><span>收入</span><strong id="statIncome">¥0.00</strong></div>
+        <div class="mini-card balance"><span>结余</span><strong id="statBalance">¥0.00</strong></div>
+      </div>
+      <div class="segmented stats-tabs" id="statsTabs">
+        <button class="active" data-tab="channel" type="button">收支渠道统计</button>
+        <button data-tab="category" type="button">收支分类统计</button>
+      </div>
+      <div class="stats-pane active" id="statsChannelPane">
+        <article class="panel chart-panel">
+          <div class="chart-head"><span class="chart-tag expense">支出渠道</span></div>
+          <div id="statChannels" class="donut-wrap"></div>
+        </article>
+        <article class="panel chart-panel">
+          <div class="chart-head"><span class="chart-tag income">收入渠道</span></div>
+          <div id="statIncomeChannels" class="donut-wrap"></div>
+        </article>
+      </div>
+      <div class="stats-pane" id="statsCategoryPane">
+        <article class="panel chart-panel">
+          <div class="chart-head"><span class="chart-tag expense">支出分类</span></div>
+          <div id="statCategories" class="donut-wrap"></div>
+        </article>
+        <article class="panel chart-panel">
+          <div class="chart-head"><span class="chart-tag income">收入分类</span></div>
+          <div id="statIncomeCategories" class="donut-wrap"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section class="page" id="settingsPage">
+      <article class="panel">
+        <div class="panel-title"><div><p class="eyebrow">SYNC</p><h3>连接 PC 端</h3></div><span class="badge" id="syncBadge">未连接</span></div>
+        <div id="syncConnectBox">
+          <div class="form-grid">
+            <label>PC 端 IP 地址<input id="syncHost" placeholder="如 192.168.0.101" autocomplete="off" /></label>
+            <label>端口<input id="syncPort" inputmode="numeric" value="8765" /></label>
+            <label>配对码<input id="syncCodeInput" inputmode="numeric" maxlength="6" placeholder="PC 设置页显示的 6 位数字" autocomplete="off" /></label>
+            <label>设备名称<input id="syncDeviceName" placeholder="我的安卓手机" maxlength="60" /></label>
+          </div>
+          <button class="primary-btn block" id="connectBtn" type="button">连接 PC 端</button>
+          <p class="hint">配对成功后 PC 端会自动识别本机并刷新配对码；PC 端可调整连接有效期（默认 7 天）或断开连接。</p>
+        </div>
+        <div id="syncInfoPanel" class="sync-info-panel" style="display:none">
+          <div class="info-row"><span>PC 端地址</span><b id="syncServerText">—</b></div>
+          <div class="info-row"><span>连接有效期至</span><b id="syncExpiresText">—</b></div>
+          <div class="info-row"><span>最近同步</span><b id="syncLastText">尚未同步</b></div>
+          <div class="info-row"><span>待同步 / 失败 / 已同步</span><b id="syncQueueText">0 / 0 / 0</b></div>
+          <div class="sync-actions">
+            <button class="secondary-btn" id="syncNowBtn" type="button">立即同步</button>
+            <button class="secondary-btn" id="initFromPcBtn" type="button">从 PC 初始化</button>
+            <button class="secondary-btn danger" id="disconnectBtn" type="button">断开连接</button>
+          </div>
+        </div>
+      </article>
+
+      <article class="panel about-panel">
+        <div class="panel-title"><div><p class="eyebrow">ABOUT</p><h3>关于</h3></div></div>
+        <p class="about-line">只为你记账 2.0 · Android</p>
+        <p class="hint">版本 v__APP_VERSION__ · 数据保存在本机 SQLite</p>
+      </article>
+    </section>
+  </main>
+
+  <nav class="bottom-nav">
+    <button class="nav-item active" data-page="assets" type="button"><span class="nav-icon">▤</span><span>资产台账</span></button>
+    <button class="nav-item" data-page="ledger" type="button"><span class="nav-icon">☰</span><span>明细账本</span></button>
+    <button class="nav-center" id="navAddTx" type="button"><span class="nav-plus">＋</span><span>记一笔</span></button>
+    <button class="nav-item" data-page="stats" type="button"><span class="nav-icon">◔</span><span>统计报表</span></button>
+    <button class="nav-item" data-page="settings" type="button"><span class="nav-icon">⚙</span><span>设置</span></button>
+  </nav>
+</div>
+
+<!-- 资产弹窗 -->
+<div class="modal-backdrop" id="assetModal">
+  <div class="modal-sheet">
+    <div class="modal-head"><h2 id="assetModalTitle">新增资产账户</h2><button class="icon-btn" type="button" data-close="assetModal">×</button></div>
+    <form id="assetForm" class="modal-form">
+      <label>账户名称<input name="name" maxlength="30" placeholder="如 招商银行储蓄卡 / 微信钱包 / 现金" /></label>
+      <label>账户类型
+        <select name="kind">
+          <option>银行卡</option><option>电子钱包</option><option>现金</option><option>信用卡</option><option>其他</option>
+        </select>
+      </label>
+      <label>账户余额<input name="balance" type="number" step="0.01" inputmode="decimal" placeholder="0.00" /></label>
+      <label>备注<input name="note" maxlength="100" placeholder="选填" /></label>
+      <p class="form-hint" id="assetFormHint" style="display:none">账户名称为跨端识别标识，创建后不可修改；余额变化会生成资产流水并同步到 PC 端。</p>
+      <div class="modal-actions">
+        <button class="secondary-btn" type="button" data-close="assetModal">取消</button>
+        <button class="primary-btn" type="submit">保存</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- 记账弹窗 -->
+<div class="modal-backdrop" id="txModal">
+  <div class="modal-sheet">
+    <div class="modal-head"><h2 id="txModalTitle">记一笔</h2><button class="icon-btn" type="button" data-close="txModal">×</button></div>
+    <form id="txForm" class="modal-form">
+      <div class="type-switch" id="txKindSwitch">
+        <button type="button" class="active" data-kind="expense">支出</button>
+        <button type="button" data-kind="income">收入</button>
+      </div>
+      <label>金额<input name="amount" type="number" step="0.01" inputmode="decimal" placeholder="0.00" /></label>
+      <div class="two-col">
+        <label>分类<div class="combo-box" id="txCategoryCombo"><input name="category" maxlength="30" placeholder="手动输入或选择分类" autocomplete="off" /><button type="button" class="combo-arrow" id="txCategoryArrow" tabindex="-1">▾</button><div class="combo-list" id="txCategoryList"></div></div></label>
+        <label>渠道账户<select name="channel"></select></label>
+      </div>
+      <div class="two-col">
+        <label>日期<input name="date" type="date" /></label>
+        <label>备注<input name="note" maxlength="100" placeholder="选填" /></label>
+      </div>
+      <div class="modal-actions">
+        <button class="danger-text-btn" id="txDeleteBtn" type="button" style="display:none">删除</button>
+        <span class="spacer"></span>
+        <button class="secondary-btn" type="button" data-close="txModal">取消</button>
+        <button class="primary-btn" type="submit">保存</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- 明细筛选抽屉 -->
+<div class="modal-backdrop" id="filterDrawer">
+  <div class="modal-sheet filter-sheet">
+    <div class="modal-head"><h2>筛选条件</h2><button class="icon-btn" type="button" data-close="filterDrawer">×</button></div>
+    <form id="filterForm" class="modal-form filter-form">
+      <label>月份<select id="ledgerMonthSelect" aria-label="月份"></select></label>
+      <label>类型
+        <select id="kindFilter" aria-label="类型">
+          <option value="all">全部类型</option>
+          <option value="expense">支出</option>
+          <option value="income">收入</option>
+        </select>
+      </label>
+      <label>分类<select id="categoryFilter" aria-label="分类"><option value="all">全部分类</option></select></label>
+      <div class="modal-actions">
+        <button class="secondary-btn" id="filterResetBtn" type="button">重置</button>
+        <button class="primary-btn" type="submit">应用筛选</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- 确认弹窗 -->
+<div class="modal-backdrop confirm" id="confirmModal">
+  <div class="confirm-box">
+    <h3 id="confirmTitle">确认</h3>
+    <p id="confirmMessage"></p>
+    <div class="confirm-actions">
+      <button class="secondary-btn" id="confirmCancel" type="button">取消</button>
+      <button class="primary-btn" id="confirmOk" type="button">确认</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="app.js?v=__APP_VERSION__"></script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+.idea/
+
+mobile-app/build/
+mobile-app/keystore/
+mobile-app/keystore.properties
+mobile-app/dist
+
+pc-app/build/

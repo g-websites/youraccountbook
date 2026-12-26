@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>只为你记账</title>
+  <link rel="stylesheet" href="/static/css/style.css?v=20261224-v2042">
+</head>
+<body>
+<div class="app-shell">
+  <aside class="sidebar">
+    <div class="brand"><div class="brand-mark">记</div><div><b>只为你记账</b><small>每一笔都有意义</small></div></div>
+    <nav>
+      <button class="nav-item active" data-page="home"><span class="nav-icon">⌂</span>概览</button>
+      <button class="nav-item" data-page="accounts"><span class="nav-icon">◈</span>账户管理</button>
+      <button class="nav-item" data-page="assets"><span class="nav-icon">◫</span>资产台账</button>
+      <button class="nav-item" data-page="assetFlows"><span class="nav-icon">⇄</span>资产流水</button>
+      <button class="nav-item" data-page="ledger"><span class="nav-icon">≡</span>明细账本</button>
+      <button class="nav-item" data-page="stats"><span class="nav-icon">▥</span>统计报表</button>
+      <button class="nav-item" data-page="system"><span class="nav-icon">☰</span>设置</button>
+    </nav>
+    <div class="sidebar-actions"><button class="sidebar-add" id="quickAdd"><span>＋</span>记一笔</button></div>
+    <div class="sidebar-foot"><span class="status-dot"></span>数据已本地保存<span class="version-tag">v2.1.1</span></div>
+  </aside>
+  <main>
+    <header class="topbar"><div><p class="eyebrow">PERSONAL LEDGER</p><h1 id="pageTitle">本月概览</h1></div><div class="top-actions"><span id="todayText"></span></div></header>
+
+    <section class="page active" id="homePage">
+      <div class="summary-grid">
+        <article class="summary-card expense"><div class="summary-head"><span>本月支出</span><i>↘</i></div><strong id="monthExpense">¥0.00</strong><small>支出总额</small></article>
+        <article class="summary-card income"><div class="summary-head"><span>本月收入</span><i>↗</i></div><strong id="monthIncome">¥0.00</strong><small>收入总额</small></article>
+        <article class="summary-card balance"><div class="summary-head"><span>本月结余</span><i>◎</i></div><strong id="monthBalance">¥0.00</strong><small>收入减支出</small></article>
+      </div>
+      <div class="stats-module-tabs"><div class="segmented" id="homeStatsTabs"><button class="active" data-tab="channel">收支渠道统计</button><button data-tab="category">收支分类统计</button></div></div>
+      <div class="stats-pane active" id="homeChannelPane">
+        <div class="home-category-grid">
+          <article class="panel"><div class="panel-head"><div><p class="eyebrow">EXPENSE</p><h3>本月支出渠道统计</h3></div></div><div id="channelChart" class="donut-wrap"></div></article>
+          <article class="panel"><div class="panel-head"><div><p class="eyebrow">INCOME</p><h3>本月收入渠道统计</h3></div></div><div id="incomeChannelChart" class="donut-wrap"></div></article>
+        </div>
+      </div>
+      <div class="stats-pane" id="homeCategoryPane">
+        <div class="home-category-grid">
+          <article class="panel"><div class="panel-head"><div><p class="eyebrow">EXPENSE</p><h3>本月支出分类统计</h3></div></div><div id="categoryChart" class="donut-wrap"></div></article>
+          <article class="panel"><div class="panel-head"><div><p class="eyebrow">INCOME</p><h3>本月收入分类统计</h3></div></div><div id="incomeCategoryChart" class="donut-wrap"></div></article>
+        </div>
+      </div>
+    </section>
+
+    <section class="page" id="ledgerPage">
+      <div class="toolbar">
+        <select id="ledgerYearSelect" aria-label="选择年份"></select>
+        <select id="kindFilter"><option value="all">全部类型</option><option value="income">收入</option><option value="expense">支出</option></select>
+        <select id="categoryFilter"><option value="all">全部分类</option></select>
+        <div class="search-wrap"><span>⌕</span><input id="searchInput" placeholder="搜索备注..."></div>
+        <button class="secondary-btn" id="exportBtn" type="button">导出 Excel</button>
+        <button class="primary-btn" id="addBtn">＋ 记一笔</button>
+        <div class="ledger-month-row" id="ledgerMonthRow"></div>
+      </div>
+      <div class="ledger-panel"><div class="ledger-head"><span>日期</span><span>分类</span><span>渠道</span><span>备注</span><span>金额</span><span>操作</span></div><div id="ledgerList"></div></div>
+    </section>
+
+    <section class="page" id="statsPage">
+      <div class="stats-toolbar"><div class="segmented" id="periodTabs"><button class="active" data-period="month">月报</button><button data-period="year">年报</button></div><select id="statsDate"></select></div>
+      <div class="summary-grid compact"><article class="summary-card expense"><div class="summary-head"><span>支出</span></div><strong id="statExpense">¥0.00</strong></article><article class="summary-card income"><div class="summary-head"><span>收入</span></div><strong id="statIncome">¥0.00</strong></article><article class="summary-card balance"><div class="summary-head"><span>结余</span></div><strong id="statBalance">¥0.00</strong></article></div>
+      <div class="stats-module-tabs"><div class="segmented" id="statsTabs"><button class="active" data-tab="channel">收支渠道统计</button><button data-tab="category">收支分类统计</button></div></div>
+      <div class="stats-pane active" id="statsChannelPane">
+        <div class="stats-grid"><article class="panel"><div class="panel-head"><div><p class="eyebrow">EXPENSE</p><h3>支出渠道统计</h3></div></div><div id="statChannels" class="donut-wrap"></div></article><article class="panel"><div class="panel-head"><div><p class="eyebrow">INCOME</p><h3>收入渠道统计</h3></div></div><div id="statIncomeChannels" class="donut-wrap"></div></article></div>
+      </div>
+      <div class="stats-pane" id="statsCategoryPane">
+        <div class="stats-grid"><article class="panel"><div class="panel-head"><div><p class="eyebrow">EXPENSE</p><h3>支出分类统计</h3></div></div><div id="statCategories" class="donut-wrap"></div></article><article class="panel"><div class="panel-head"><div><p class="eyebrow">INCOME</p><h3>收入分类统计</h3></div></div><div id="statIncomeCategories" class="donut-wrap"></div></article></div>
+      </div>
+    </section>
+
+    <section class="page" id="systemPage">
+      <article class="panel license-panel">
+        <div class="panel-head"><div><p class="eyebrow">LICENSE</p><h3>软件授权</h3></div></div>
+        <p class="license-desc">把本机机器码发给授权方换取授权码，粘贴到下面点「验证」。验证通过后授权信息会保存在本机，重启仍有效。</p>
+        <div class="license-selfhelp" id="licSelfHelp" hidden>
+          <div class="license-selfhelp-title">自助授权</div>
+          <p class="license-selfhelp-text">也可以自助获取授权码：前往 <b>https://pdshow.cn</b> 网站，点击进入「软件工具授权」这个产品，点击「演示环境」即可打开自助授权页面。</p>
+          <div class="license-selfhelp-actions"><button class="secondary-btn" id="licOpenSiteBtn" type="button">打开 pdshow.cn</button></div>
+        </div>
+        <div class="license-box">
+          <div class="license-box-head">本机信息</div>
+          <div class="license-row"><span class="k">软件标识</span><b class="mono" id="licSoft">youraccountbook（只为你记账）</b></div>
+          <div class="license-row"><span class="k">本机机器码</span><b class="mono" id="licMachine">读取中…</b><span class="license-grow"></span><button class="ghost-btn" id="licCopyBtn" type="button" disabled>复制</button></div>
+          <div class="license-tip" id="licHwHint" hidden></div>
+        </div>
+        <div class="license-box ok" id="licInfoPanel" hidden>
+          <div class="license-box-head">✓ 授权信息</div>
+          <div class="license-row"><span class="k">授权开始时间</span><b id="liStart">—</b></div>
+          <div class="license-row"><span class="k">截止时间</span><b id="liExpiry">—</b></div>
+          <div class="license-row"><span class="k">剩余时间</span><b id="liRemain">—</b></div>
+        </div>
+        <div class="license-msg" id="licMsg" hidden></div>
+        <label class="license-label" for="licCode">授权码</label>
+        <textarea class="license-code" id="licCode" rows="3" spellcheck="false" placeholder="把授权方发来的授权码整段粘贴到这里"></textarea>
+        <div class="license-actions"><button class="primary-btn" id="licVerifyBtn" type="button">验证</button></div>
+      </article>
+      <article class="panel sync-panel"><div class="panel-head"><div><p class="eyebrow">SYNC</p><h3>移动端同步</h3></div></div><div class="setting-row"><div><b>开启同步通道</b><small>开启后移动端可把账本同步到本机（仅同一局域网）</small></div><label class="switch"><input type="checkbox" id="optSyncEnabled"><span class="slider"></span></label></div><div id="syncDetail" class="sync-detail" style="display:none"><div class="sync-info"><div class="sync-info-item"><span class="sync-label">局域网地址</span><span class="sync-value" id="syncAddr">—</span></div><div class="sync-info-item"><span class="sync-label">配对码</span><span class="sync-code-wrap"><span class="sync-value sync-code" id="syncCode">—</span><button class="eye-btn" id="syncCodeToggle" type="button" title="显示配对码" aria-label="显示或隐藏配对码">👁</button></span></div><div class="sync-info-item"><span class="sync-label">配对码有效期</span><span class="sync-value">5 分钟自动刷新 · 剩余 <span id="syncCodeCountdown">--:--</span></span></div><div class="sync-info-item"><span class="sync-label">新设备默认有效期</span><select id="syncDefaultValidity" class="sync-validity-select"><option value="1">1 天</option><option value="3">3 天</option><option value="7">7 天</option><option value="15">15 天</option><option value="30">30 天</option></select></div></div><div class="sync-tip">在手机端「设置 → 连接 PC 端」输入以上地址与配对码完成连接；配对码每 5 分钟自动刷新，有新设备配对成功后会立即刷新。</div><div class="sync-devices"><div class="sync-devices-title">已配对设备</div><div id="syncDevices"></div></div></div></article>
+      <article class="panel desktop-settings-panel"><div class="panel-head"><div><p class="eyebrow">DESKTOP</p><h3>桌面行为</h3></div></div><div class="setting-row"><div><b>开机自动启动</b><small>随 Windows 登录自动运行，无需管理员权限</small></div><label class="switch"><input type="checkbox" id="optAutostart"><span class="slider"></span></label></div><div class="setting-actions"><button class="primary-btn" id="saveSystemConfig" type="button">保存桌面设置</button></div></article>
+      <article class="panel restore-panel"><div class="panel-head"><div><p class="eyebrow">DATA</p><h3>数据恢复</h3></div></div><p class="restore-hint">从外部备份文件（.db）恢复数据，会覆盖当前所有记录；当前库会先自动备份为 account.db.bak.* 以防意外。</p><div class="restore-row"><input type="file" id="restoreFile" accept=".db,.sqlite,.sqlite3"><button class="primary-btn" id="restoreBtn" type="button">立即恢复</button></div></article>
+    </section>
+
+    <section class="page" id="accountsPage">
+      <div class="assets-toolbar">
+        <div><p class="eyebrow">ACCOUNT VAULT</p><h3>平台账户管理</h3></div>
+        <button class="primary-btn" id="addAccountBtn">＋ 新增账户</button>
+      </div>
+      <div class="account-list" id="accountList"></div>
+    </section>
+
+    <section class="page" id="assetsPage">
+      <div class="assets-toolbar"><div><p class="eyebrow">ASSET LEDGER</p><h3>个人资产余额台账</h3></div><button class="primary-btn" id="addAssetBtn">＋ 新增资产</button></div>
+      <article class="panel assets-summary"><span>资产账户合计</span><strong id="assetTotal">¥0.00</strong><small>所有资产账户余额</small></article>
+      <div class="asset-list" id="assetList"></div>
+    </section>
+
+    <section class="page" id="assetFlowsPage">
+      <div class="asset-flow-toolbar">
+        <div class="asset-flow-select"><label>资产账户<select id="assetFlowSelect"></select></label></div>
+        <div class="asset-flow-date"><label>开始日期<input id="assetFlowStart" type="date"></label><span>至</span><label>结束日期<input id="assetFlowEnd" type="date"></label><button class="secondary-btn" id="assetFlowClear" type="button">清空筛选</button></div>
+      </div>
+      <article class="panel asset-flow-summary"><div><span>当前资产</span><strong id="assetFlowName">—</strong></div><div><span>当前余额</span><strong id="assetFlowBalance">¥0.00</strong></div><div><span>筛选变动合计</span><strong id="assetFlowChange">¥0.00</strong></div></article>
+      <article class="panel asset-flow-panel"><div class="asset-flow-table-wrap"><table class="asset-flow-table"><colgroup><col class="asset-flow-col-time"><col class="asset-flow-col-reason"><col class="asset-flow-col-change"><col class="asset-flow-col-before"><col class="asset-flow-col-after"></colgroup><thead><tr><th>时间</th><th>变动原因</th><th>变动金额</th><th>变动前余额</th><th>变动后余额</th></tr></thead><tbody id="assetFlowList"></tbody></table></div></article>
+    </section>
+  </main>
+</div>
+
+<div class="modal-backdrop" id="assetModal" aria-hidden="true"><div class="modal"><div class="modal-head"><div><p class="eyebrow">ASSET ACCOUNT</p><h2 id="assetFormTitle">新增资产账户</h2></div><button class="icon-btn" data-close="assetModal">×</button></div><form id="assetForm"><div class="form-grid"><label>账户名称<input name="name" maxlength="50" placeholder="例如：招商银行储蓄卡" required></label><label>账户类型<select name="kind"><option>电子钱包</option><option>银行卡</option><option>信用卡</option><option>投资账户</option><option>现金</option><option>其他</option></select></label><label>当前余额<div class="amount-input"><span>¥</span><input name="balance" type="number" step="0.01" value="0" required></div></label><label>备注<input name="note" maxlength="300" placeholder="可填写尾号或说明"></label></div><div class="modal-actions"><button type="button" class="secondary-btn" data-close="assetModal">取消</button><button type="submit" class="primary-btn">保存资产</button></div></form></div></div>
+
+<div class="modal-backdrop" id="accountModal" aria-hidden="true"><div class="modal"><div class="modal-head"><div><p class="eyebrow">PLATFORM ACCOUNT</p><h2 id="accountFormTitle">新增账户</h2></div><button class="icon-btn" data-close="accountModal">×</button></div><form id="accountForm"><div class="form-grid"><label>平台名称<input name="platform" maxlength="50" placeholder="例如：淘宝、京东、网银" required></label><label>平台地址<input name="url" maxlength="200" placeholder="https://（可选）"></label><label>账户<input name="account" maxlength="200" placeholder="登录账号 / 手机号 / 邮箱" required></label><label>密码<div class="password-input"><input name="password" type="password" maxlength="200" autocomplete="new-password" placeholder="登录密码（可选）"><button type="button" class="eye-btn" id="accountPwdEye" title="显示/隐藏密码">👁</button></div></label><label class="full">备注<textarea name="note" rows="3" maxlength="300" placeholder="补充说明（可选）"></textarea></label></div><div class="modal-actions"><button type="button" class="secondary-btn" data-close="accountModal">取消</button><button type="submit" class="primary-btn">保存账户</button></div></form></div></div>
+
+<div class="modal-backdrop" id="formModal" aria-hidden="true"><div class="modal"><div class="modal-head"><div><p class="eyebrow">NEW TRANSACTION</p><h2 id="formTitle">记一笔</h2></div><button class="icon-btn" data-close="formModal">×</button></div><form id="transactionForm">
+  <div class="type-switch type-switch-three"><button type="button" class="active" data-kind="expense">支出</button><button type="button" data-kind="income">收入</button><button type="button" data-kind="transfer">转账</button></div>
+  <div class="form-grid">
+    <label>金额<div class="amount-input"><span>¥</span><input name="amount" type="number" min="0.01" step="0.01" placeholder="0.00" required></div></label>
+    <label>日期<input name="date" type="date" required></label>
+    <label data-flow="normal">分类<div class="combo-box" id="pcCategoryCombo"><input name="category" maxlength="30" placeholder="手动输入或选择分类" autocomplete="off"><button type="button" class="combo-arrow" id="pcCategoryArrow" tabindex="-1">▾</button><div class="combo-list" id="pcCategoryList"></div></div></label>
+    <label data-flow="normal">渠道<select name="channel"></select></label>
+    <label data-flow="flow">转出账户<select name="source_asset"></select></label>
+    <label data-flow="flow">转入账户<select name="target_asset"></select></label>
+    <label data-flow="flow">手续费<div class="amount-input"><span>¥</span><input name="fee" type="number" min="0" step="0.01" placeholder="0.00"></div></label>
+    <label class="full">备注<input name="note" maxlength="300" placeholder="添加备注（可选）"></label>
+  </div>
+  <div class="modal-actions"><button type="button" class="secondary-btn" data-close="formModal">取消</button><button type="submit" class="primary-btn">保存记录</button></div>
+</form></div></div>
+
+<div class="modal-backdrop" id="aiModal" aria-hidden="true"><div class="modal ai-modal"><div class="modal-head"><div><p class="eyebrow">AI ACCOUNTING</p><h2>AI记账</h2></div><div style="display:flex;gap:8px;align-items:center"><button class="secondary-btn" id="aiClear" type="button" style="height:32px;padding:0 12px">清空对话</button><button class="icon-btn" data-close="aiModal">×</button></div></div><div class="ai-chat" id="aiChat"></div><div class="ai-input-row"><textarea id="aiInput" maxlength="2000" placeholder="请告诉我这笔收支，例如：今天中午12点半买了水果花了12元，用支付宝支付。"></textarea><button class="primary-btn" id="aiSend" type="button">发送</button></div></div></div>
+
+<div class="modal-backdrop confirm-backdrop" id="confirmModal" aria-hidden="true"><div class="confirm-modal"><div class="confirm-icon" id="confirmIcon">!</div><h3 id="confirmTitle">确认操作</h3><p id="confirmText">此操作无法撤销，请确认。</p><div class="modal-actions"><button class="secondary-btn" id="confirmCancel">再想想</button><button class="danger-btn" id="confirmOk">确认</button></div></div></div>
+<div class="toast" id="toast"></div>
+<script type="module" src="/static/js/app.js?v=2.1.1"></script>
+</body></html>
