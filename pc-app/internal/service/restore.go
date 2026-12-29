@@ -93,6 +93,12 @@ func (s *Service) RestoreFromFile(srcPath string) (*modelsRestoreResult, error) 
 			return nil, httpErr(400, "上传文件不是有效的 SQLite 数据库")
 		}
 		if cnt == 0 {
+			// 旧备份不含附件表：清空当前库附件元数据，避免恢复后的明细误挂旧附件
+			if t.Name == "transaction_attachments" {
+				if _, err := conn.ExecContext(ctx, `DELETE FROM transaction_attachments`); err != nil {
+					return nil, httpErr(500, fmt.Sprintf("恢复失败：%v", err))
+				}
+			}
 			continue
 		}
 		rows, err := conn.QueryContext(ctx, fmt.Sprintf(`PRAGMA src.table_info(%s)`, quoteIdent(t.Name)))
@@ -133,6 +139,33 @@ func (s *Service) RestoreFromFile(srcPath string) (*modelsRestoreResult, error) 
 			fmt.Sprintf(`INSERT INTO %s (%s) SELECT %s FROM src.%s`,
 				quoteIdent(t.Name), colList, colList, quoteIdent(t.Name))); err != nil {
 			return nil, httpErr(500, fmt.Sprintf("恢复失败：%v", err))
+		}
+	}
+	// 清理未在附件表中引用的磁盘文件（如恢复旧备份或换库后遗留的附件）
+	keepFiles := map[string]bool{}
+	attRows, err := conn.QueryContext(ctx, `SELECT stored_name FROM transaction_attachments`)
+	if err != nil {
+		return nil, httpErr(500, fmt.Sprintf("恢复失败：%v", err))
+	}
+	for attRows.Next() {
+		var name string
+		if err := attRows.Scan(&name); err != nil {
+			attRows.Close()
+			return nil, httpErr(500, fmt.Sprintf("恢复失败：%v", err))
+		}
+		keepFiles[filepath.Base(name)] = true
+	}
+	if err := attRows.Err(); err != nil {
+		attRows.Close()
+		return nil, httpErr(500, fmt.Sprintf("恢复失败：%v", err))
+	}
+	attRows.Close()
+	if entries, err := os.ReadDir(s.Paths.AttachmentsDir()); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || keepFiles[entry.Name()] {
+				continue
+			}
+			_ = os.Remove(filepath.Join(s.Paths.AttachmentsDir(), entry.Name()))
 		}
 	}
 	return &modelsRestoreResult{OK: true, Backup: backupName}, nil

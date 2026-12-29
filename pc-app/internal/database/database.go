@@ -111,7 +111,7 @@ var Tables = []TableDef{
 		Columns: []ColumnDef{
 			{"id", "INTEGER"}, {"name", "VARCHAR(50)"}, {"kind", "VARCHAR(30)"},
 			{"balance", "FLOAT"}, {"note", "VARCHAR(300)"}, {"created_at", "DATETIME"},
-			{"sync_uuid", "VARCHAR(36)"},
+			{"sync_uuid", "VARCHAR(36)"}, {"sync_opening_balance", "FLOAT"}, {"sync_manual_delta", "FLOAT"},
 		},
 		CreateSQL: `CREATE TABLE IF NOT EXISTS assets (
 	id INTEGER NOT NULL, 
@@ -121,6 +121,8 @@ var Tables = []TableDef{
 	note VARCHAR(300), 
 	created_at DATETIME, 
 	sync_uuid VARCHAR(36), 
+	sync_opening_balance FLOAT, 
+	sync_manual_delta FLOAT NOT NULL DEFAULT 0,
 	PRIMARY KEY (id)
 )`,
 		Indexes: []string{
@@ -232,11 +234,77 @@ var Tables = []TableDef{
 )`,
 	},
 	{
+		Name: "transaction_attachments",
+		Columns: []ColumnDef{
+			{"id", "INTEGER"}, {"transaction_id", "INTEGER"}, {"file_name", "VARCHAR(255)"},
+			{"stored_name", "VARCHAR(120)"}, {"mime_type", "VARCHAR(120)"}, {"size", "INTEGER"},
+			{"created_at", "DATETIME"}, {"sync_uuid", "VARCHAR(36)"},
+		},
+		CreateSQL: `CREATE TABLE IF NOT EXISTS transaction_attachments (
+	id INTEGER NOT NULL, 
+	transaction_id INTEGER NOT NULL, 
+	file_name VARCHAR(255) NOT NULL, 
+	stored_name VARCHAR(120) NOT NULL, 
+	mime_type VARCHAR(120) NOT NULL, 
+	size INTEGER NOT NULL DEFAULT 0, 
+	created_at DATETIME, 
+	sync_uuid VARCHAR(36), 
+	PRIMARY KEY (id)
+)`,
+		Indexes: []string{
+			`CREATE INDEX IF NOT EXISTS ix_transaction_attachments_id ON transaction_attachments (id)`,
+			`CREATE INDEX IF NOT EXISTS ix_transaction_attachments_transaction_id ON transaction_attachments (transaction_id)`,
+			`CREATE INDEX IF NOT EXISTS ix_transaction_attachments_sync_uuid ON transaction_attachments (sync_uuid)`,
+		},
+	},
+	{
+		Name: "sync_records",
+		Columns: []ColumnDef{
+			{"entity_type", "VARCHAR(30)"}, {"entity_uuid", "VARCHAR(64)"}, {"action", "VARCHAR(20)"},
+			{"op_uuid", "VARCHAR(64)"}, {"payload_json", "TEXT"}, {"pending", "INTEGER"}, {"updated_at", "DATETIME"},
+		},
+		CreateSQL: `CREATE TABLE IF NOT EXISTS sync_records (
+	entity_type VARCHAR(30) NOT NULL,
+	entity_uuid VARCHAR(64) NOT NULL,
+	action VARCHAR(20) NOT NULL,
+	op_uuid VARCHAR(64) NOT NULL,
+	payload_json TEXT NOT NULL,
+	pending INTEGER NOT NULL DEFAULT 0,
+	updated_at DATETIME,
+	PRIMARY KEY (entity_type, entity_uuid)
+)`,
+		Indexes: []string{
+			`CREATE INDEX IF NOT EXISTS ix_sync_records_pending ON sync_records (pending)`,
+		},
+	},
+	{
+		Name: "sync_conflicts",
+		Columns: []ColumnDef{
+			{"entity_type", "VARCHAR(30)"}, {"entity_uuid", "VARCHAR(64)"},
+			{"pc_action", "VARCHAR(20)"}, {"pc_op_uuid", "VARCHAR(64)"}, {"pc_payload", "TEXT"},
+			{"android_action", "VARCHAR(20)"}, {"android_op_uuid", "VARCHAR(64)"}, {"android_payload", "TEXT"},
+			{"resolution", "VARCHAR(20)"}, {"detected_at", "DATETIME"},
+		},
+		CreateSQL: `CREATE TABLE IF NOT EXISTS sync_conflicts (
+	entity_type VARCHAR(30) NOT NULL,
+	entity_uuid VARCHAR(64) NOT NULL,
+	pc_action VARCHAR(20) NOT NULL,
+	pc_op_uuid VARCHAR(64) NOT NULL,
+	pc_payload TEXT NOT NULL,
+	android_action VARCHAR(20) NOT NULL,
+	android_op_uuid VARCHAR(64) NOT NULL,
+	android_payload TEXT NOT NULL,
+	resolution VARCHAR(20) NOT NULL DEFAULT '',
+	detected_at DATETIME,
+	PRIMARY KEY (entity_type, entity_uuid)
+)`,
+	},
+	{
 		Name: "transactions",
 		Columns: []ColumnDef{
 			{"id", "INTEGER"}, {"kind", "VARCHAR(10)"}, {"category", "VARCHAR(30)"},
 			{"channel", "VARCHAR(30)"}, {"amount", "FLOAT"}, {"note", "VARCHAR(300)"},
-			{"date", "VARCHAR(10)"}, {"created_at", "DATETIME"}, {"sync_uuid", "VARCHAR(36)"},
+			{"date", "VARCHAR(10)"}, {"time", "VARCHAR(8)"}, {"created_at", "DATETIME"}, {"sync_uuid", "VARCHAR(36)"}, {"sync_derived", "INTEGER"},
 		},
 		CreateSQL: `CREATE TABLE IF NOT EXISTS transactions (
 	id INTEGER NOT NULL, 
@@ -246,8 +314,10 @@ var Tables = []TableDef{
 	amount FLOAT NOT NULL, 
 	note VARCHAR(300), 
 	date VARCHAR(10) NOT NULL, 
+	time VARCHAR(8), 
 	created_at DATETIME, 
 	sync_uuid VARCHAR(36), 
+	sync_derived INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (id)
 )`,
 		Indexes: []string{
@@ -276,10 +346,23 @@ func Open(dbPath string) (*sql.DB, error) {
 
 // EnsureSchema 建表建索引（对应 Base.metadata.create_all）。
 func EnsureSchema(db *sql.DB) error {
+	if err := ensureTables(db); err != nil {
+		return err
+	}
+	return ensureIndexes(db)
+}
+
+func ensureTables(db *sql.DB) error {
 	for _, t := range Tables {
 		if _, err := db.Exec(t.CreateSQL); err != nil {
 			return fmt.Errorf("create table %s: %w", t.Name, err)
 		}
+	}
+	return nil
+}
+
+func ensureIndexes(db *sql.DB) error {
+	for _, t := range Tables {
 		for _, idx := range t.Indexes {
 			if _, err := db.Exec(idx); err != nil {
 				return fmt.Errorf("create index on %s: %w", t.Name, err)
@@ -292,7 +375,7 @@ func EnsureSchema(db *sql.DB) error {
 // AlignSchema 轻量结构对齐：以当前模型为准，补建缺失表、为已存在的表补齐模型新增列；
 // 只做增量补充，不删除任何现有表、列或数据（对应 1.0 _align_schema）。
 func AlignSchema(db *sql.DB) error {
-	if err := EnsureSchema(db); err != nil {
+	if err := ensureTables(db); err != nil {
 		return err
 	}
 	for _, t := range Tables {
@@ -313,7 +396,8 @@ func AlignSchema(db *sql.DB) error {
 			}
 		}
 	}
-	return nil
+	// 先补列再建索引，避免旧库新增列上的索引在补列前执行失败。
+	return ensureIndexes(db)
 }
 
 func tableColumns(db *sql.DB, table string) (map[string]bool, error) {
@@ -382,12 +466,81 @@ func MigrateSyncLogUnique(db *sql.DB) error {
 	return tx.Commit()
 }
 
-// InitSchema 启动时完整初始化：create_all + 结构对齐 + sync_log 迁移。
+// backfillSyncUUIDs 为历史本机数据补齐 sync_uuid，确保 PC 新建的明细/资产/附件
+// 在双向同步时能够与 Android 端稳定对应。
+func backfillSyncUUIDs(db *sql.DB) error {
+	stmts := []string{
+		`UPDATE assets SET sync_uuid = lower(hex(randomblob(16))) WHERE sync_uuid IS NULL OR TRIM(sync_uuid) = ''`,
+		`UPDATE transactions SET sync_uuid = lower(hex(randomblob(16))) WHERE sync_uuid IS NULL OR TRIM(sync_uuid) = ''`,
+		`UPDATE transaction_attachments SET sync_uuid = lower(hex(randomblob(16))) WHERE sync_uuid IS NULL OR TRIM(sync_uuid) = ''`,
+	}
+	for _, s := range stmts {
+		if _, err := db.Exec(s); err != nil {
+			return fmt.Errorf("backfill sync_uuid: %w", err)
+		}
+	}
+	return nil
+}
+
+// ensureSyncRevision 维护全量账本数据版本号（sync_meta.revision）。
+// 明细、资产、资产流水、附件、业务配置发生任何本地写入时由触发器自增，
+// Android 端心跳据此判断是否需要回拉 PC 全量快照。
+func ensureSyncRevision(db *sql.DB) error {
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS sync_meta (
+		"key" VARCHAR(50) NOT NULL,
+		value VARCHAR(200) NOT NULL,
+		PRIMARY KEY ("key")
+	)`); err != nil {
+		return fmt.Errorf("create sync_meta: %w", err)
+	}
+	if _, err := db.Exec(`INSERT OR IGNORE INTO sync_meta ("key", value) VALUES ('revision', '1')`); err != nil {
+		return fmt.Errorf("init sync revision: %w", err)
+	}
+	tables := []string{"transactions", "assets", "asset_ledgers", "transaction_attachments", "app_settings"}
+	for _, table := range tables {
+		for _, suffix := range []string{"ai", "au", "ad"} {
+			name := fmt.Sprintf("trg_sync_rev_%s_%s", table, suffix)
+			event := map[string]string{"ai": "AFTER INSERT", "au": "AFTER UPDATE", "ad": "AFTER DELETE"}[suffix]
+			stmt := fmt.Sprintf(`CREATE TRIGGER IF NOT EXISTS %s %s ON %s BEGIN
+				UPDATE sync_meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE "key" = 'revision';
+			END`, name, event, table)
+			if _, err := db.Exec(stmt); err != nil {
+				return fmt.Errorf("create %s: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// InitSchema 启动时完整初始化：create_all + 结构对齐 + sync_log 迁移 + 同步版本维护。
 func InitSchema(db *sql.DB) error {
 	if err := AlignSchema(db); err != nil {
 		return err
 	}
-	return MigrateSyncLogUnique(db)
+	if err := MigrateSyncLogUnique(db); err != nil {
+		return err
+	}
+	if err := backfillTransactionTimes(db); err != nil {
+		return err
+	}
+	if err := backfillSyncUUIDs(db); err != nil {
+		return err
+	}
+	return ensureSyncRevision(db)
+}
+
+// backfillTransactionTimes 为旧库明细补齐时分秒：沿用原 created_at 的时分秒，保持历史时间顺序。
+func backfillTransactionTimes(db *sql.DB) error {
+	_, err := db.Exec(`UPDATE transactions
+		SET time = COALESCE(
+			NULLIF(substr(replace(COALESCE(created_at, ''), 'T', ' '), 12, 8), ''),
+			'00:00:00'
+		)
+		WHERE time IS NULL OR TRIM(time) = ''`)
+	if err != nil {
+		return fmt.Errorf("backfill transaction time: %w", err)
+	}
+	return nil
 }
 
 // TableNames 返回已知表名（按字母序）。

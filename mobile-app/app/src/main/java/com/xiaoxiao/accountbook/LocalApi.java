@@ -1,22 +1,37 @@
 package com.xiaoxiao.accountbook;
 
+import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
+import android.net.Uri;
+import android.provider.OpenableColumns;
+import android.util.Log;
+import android.webkit.MimeTypeMap;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 
@@ -27,7 +42,9 @@ import java.util.UUID;
 public class LocalApi {
 
     static final String DB_NAME = "accountbook.db";
-    static final int DB_VERSION = 1;
+    static final int DB_VERSION = 5;
+    static final long MAX_ATTACHMENT_BYTES = 20L * 1024 * 1024;
+    static final int MAX_ATTACHMENTS_PER_TX = 20;
 
     static final String[] DEFAULT_EXPENSE = {"购物", "餐饮", "交通", "居住", "医疗", "教育", "通讯", "娱乐", "其他"};
     static final String[] DEFAULT_INCOME = {"工资", "兼职", "其他"};
@@ -50,33 +67,122 @@ public class LocalApi {
 
         @Override
         public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+            if (tableExists(db, "transaction_attachments") && !hasColumn(db, "transaction_attachments", "sync_uuid")) {
+                db.execSQL("ALTER TABLE transaction_attachments ADD COLUMN sync_uuid TEXT");
+            }
+            if (tableExists(db, "assets")) {
+                if (!hasColumn(db, "assets", "sync_opening_balance")) db.execSQL("ALTER TABLE assets ADD COLUMN sync_opening_balance REAL");
+                if (!hasColumn(db, "assets", "sync_manual_delta")) db.execSQL("ALTER TABLE assets ADD COLUMN sync_manual_delta REAL NOT NULL DEFAULT 0");
+            }
+            if (tableExists(db, "transactions") && !hasColumn(db, "transactions", "sync_derived")) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN sync_derived INTEGER NOT NULL DEFAULT 0");
+            }
+            if (tableExists(db, "transactions") && !hasColumn(db, "transactions", "time")) {
+                db.execSQL("ALTER TABLE transactions ADD COLUMN time TEXT");
+            }
             createTables(db);
+            if (oldVersion < 3) backfillAttachmentSync(db);
+            if (oldVersion < 5) LedgerRebuild.migrateTransactionTimeV5(db);
+        }
+    }
+
+    private static boolean tableExists(SQLiteDatabase db, String table) {
+        try (Cursor c = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", new String[]{table})) {
+            return c.moveToFirst();
+        }
+    }
+
+    private static boolean hasColumn(SQLiteDatabase db, String table, String column) {
+        try (Cursor c = db.rawQuery("PRAGMA table_info(" + table + ")", null)) {
+            int idx = c.getColumnIndex("name");
+            while (c.moveToNext()) {
+                if (idx >= 0 && column.equals(c.getString(idx))) return true;
+            }
+        }
+        return false;
+    }
+
+    private static void backfillAttachmentSync(SQLiteDatabase db) {
+        try {
+            List<String[]> rows = new ArrayList<>();
+            try (Cursor c = db.rawQuery(
+                    "SELECT a.id, a.file_name, a.mime_type, COALESCE(a.size, 0), COALESCE(a.created_at, ''), " +
+                            "COALESCE(t.sync_uuid, ''), a.transaction_id " +
+                            "FROM transaction_attachments a JOIN transactions t ON t.id = a.transaction_id " +
+                            "WHERE a.sync_uuid IS NULL OR a.sync_uuid = ''", null)) {
+                while (c.moveToNext()) {
+                    rows.add(new String[]{
+                            String.valueOf(c.getLong(0)), c.getString(1), c.getString(2),
+                            String.valueOf(c.getLong(3)), c.getString(4), c.getString(5),
+                            String.valueOf(c.getLong(6))
+                    });
+                }
+            }
+            for (String[] row : rows) {
+                long attId = Long.parseLong(row[0]);
+                long txId = Long.parseLong(row[6]);
+                String txUuid = row[5];
+                if (txUuid == null || txUuid.isEmpty()) {
+                    txUuid = UUID.randomUUID().toString();
+                    ContentValues tv = new ContentValues();
+                    tv.put("sync_uuid", txUuid);
+                    db.update("transactions", tv, "id = ?", new String[]{String.valueOf(txId)});
+                }
+                String attUuid = UUID.randomUUID().toString();
+                ContentValues av = new ContentValues();
+                av.put("sync_uuid", attUuid);
+                db.update("transaction_attachments", av, "id = ?", new String[]{String.valueOf(attId)});
+                enqueue(db, attUuid, "attachment.add", attachmentPayload(
+                        attUuid, txUuid, row[1], row[2], Long.parseLong(row[3]), row[4]));
+            }
+        } catch (Exception ignored) {
         }
     }
 
     private static void createTables(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE IF NOT EXISTS transactions (" +
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, category TEXT NOT NULL, " +
-                "channel TEXT NOT NULL, amount REAL NOT NULL, note TEXT, date TEXT NOT NULL, " +
-                "created_at TEXT, sync_uuid TEXT)");
+                "channel TEXT NOT NULL, amount REAL NOT NULL, note TEXT, date TEXT NOT NULL, time TEXT, " +
+                "created_at TEXT, sync_uuid TEXT, sync_derived INTEGER NOT NULL DEFAULT 0)");
         db.execSQL("CREATE INDEX IF NOT EXISTS ix_transactions_sync_uuid ON transactions (sync_uuid)");
         db.execSQL("CREATE TABLE IF NOT EXISTS assets (" +
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, " +
-                "balance REAL NOT NULL DEFAULT 0, note TEXT, created_at TEXT, sync_uuid TEXT)");
+                "balance REAL NOT NULL DEFAULT 0, note TEXT, created_at TEXT, sync_uuid TEXT, " +
+                "sync_opening_balance REAL, sync_manual_delta REAL NOT NULL DEFAULT 0)");
         db.execSQL("CREATE TABLE IF NOT EXISTS asset_ledgers (" +
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, asset_id INTEGER NOT NULL, asset_name TEXT NOT NULL, " +
                 "change_amount REAL NOT NULL, balance_before REAL NOT NULL, balance_after REAL NOT NULL, " +
                 "reason TEXT, ref_type TEXT, ref_id INTEGER, created_at TEXT)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS transaction_attachments (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, transaction_id INTEGER NOT NULL, " +
+                "file_name TEXT NOT NULL, stored_name TEXT NOT NULL, mime_type TEXT NOT NULL, " +
+                "size INTEGER NOT NULL DEFAULT 0, created_at TEXT, sync_uuid TEXT)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS ix_transaction_attachments_tx ON transaction_attachments (transaction_id)");
+        db.execSQL("CREATE INDEX IF NOT EXISTS ix_transaction_attachments_sync_uuid ON transaction_attachments (sync_uuid)");
         db.execSQL("CREATE TABLE IF NOT EXISTS sync_queue (" +
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT NOT NULL, type TEXT NOT NULL, " +
                 "occurred_at TEXT NOT NULL, payload_json TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', " +
                 "note TEXT, created_at TEXT)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS sync_records (" +
+                "entity_type TEXT NOT NULL, entity_uuid TEXT NOT NULL, action TEXT NOT NULL, " +
+                "op_uuid TEXT NOT NULL, payload_json TEXT NOT NULL, pending INTEGER NOT NULL DEFAULT 0, " +
+                "updated_at TEXT, PRIMARY KEY (entity_type, entity_uuid))");
+        db.execSQL("CREATE INDEX IF NOT EXISTS ix_sync_records_pending ON sync_records (pending)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS sync_conflicts (" +
+                "entity_type TEXT NOT NULL, entity_uuid TEXT NOT NULL, pc_action TEXT, pc_op_uuid TEXT, " +
+                "pc_payload TEXT, android_action TEXT, android_op_uuid TEXT, android_payload TEXT, " +
+                "pc_summary TEXT, android_summary TEXT, resolution TEXT DEFAULT '', detected_at TEXT, " +
+                "PRIMARY KEY (entity_type, entity_uuid))");
         db.execSQL("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)");
     }
 
     static synchronized SQLiteDatabase open(Context ctx) {
         SQLiteDatabase db = new DbHelper(ctx.getApplicationContext()).getWritableDatabase();
         seedDefaults(db);
+        if (getMeta(db, "sync_baseline_version") == null) {
+            seedBaselineSyncRecords(db);
+            setMeta(db, "sync_baseline_version", "1");
+        }
         return db;
     }
 
@@ -179,13 +285,26 @@ public class LocalApi {
 
             if (p.equals("/api/transactions") && method.equals("GET")) return listTransactions(db, query);
             if (p.equals("/api/transactions") && method.equals("POST")) return createTransaction(db, in);
+            if (p.startsWith("/api/transactions/") && p.endsWith("/attachments")) {
+                String[] segs = p.split("/");
+                if (segs.length == 5) {
+                    long txId = Long.parseLong(segs[3]);
+                    if (method.equals("GET")) return listTransactionAttachments(db, txId);
+                    if (method.equals("POST")) return attachStagedFiles(ctx, db, txId, in);
+                }
+            }
             if (p.startsWith("/api/transactions/") && method.equals("PUT")) {
                 long id = Long.parseLong(p.split("/")[3]);
                 return updateTransaction(db, id, in);
             }
             if (p.startsWith("/api/transactions/") && method.equals("DELETE")) {
                 long id = Long.parseLong(p.split("/")[3]);
-                return deleteTransaction(db, id);
+                return deleteTransaction(ctx, db, id);
+            }
+            if (p.equals("/api/attachments/staging/discard") && method.equals("POST")) return discardStagedAttachments(ctx, in);
+            if (p.startsWith("/api/attachments/") && method.equals("DELETE")) {
+                long id = Long.parseLong(p.split("/")[3]);
+                return deleteAttachment(ctx, db, id);
             }
 
             if (p.equals("/api/stats") && method.equals("GET")) return stats(db, query);
@@ -210,6 +329,17 @@ public class LocalApi {
 
     static String today() {
         return new SimpleDateFormat("yyyy-MM-dd", Locale.CHINA).format(new Date());
+    }
+
+    static String resolveTransactionTime(String inTime, String date, String oldTime, String oldCreatedAt) {
+        String norm = LedgerRebuild.normalizeTimeOfDay(inTime);
+        if (norm != null && !norm.isEmpty()) return norm;
+        String oldNorm = LedgerRebuild.normalizeTimeOfDay(oldTime);
+        if (oldNorm != null && !oldNorm.isEmpty()) return oldNorm;
+        String created = trim(oldCreatedAt);
+        if (!created.isEmpty()) return LedgerRebuild.timePartFromCreated(created);
+        if (trim(date).equals(today())) return LedgerRebuild.nowTimeDB();
+        return "00:00:00";
     }
 
     static String inferAssetKind(String name) {
@@ -351,6 +481,8 @@ public class LocalApi {
             v.put("note", note);
             v.put("created_at", now);
             v.put("sync_uuid", uuid);
+            v.put("sync_opening_balance", balance);
+            v.put("sync_manual_delta", 0.0);
             long id = db.insertOrThrow("assets", null, v);
             ContentValues lv = new ContentValues();
             lv.put("asset_id", id);
@@ -363,12 +495,7 @@ public class LocalApi {
             lv.put("ref_id", id);
             lv.put("created_at", now);
             db.insertOrThrow("asset_ledgers", null, lv);
-            JSONObject payload = new JSONObject();
-            payload.put("name", name);
-            payload.put("kind", kind);
-            payload.put("balance", balance);
-            payload.put("note", note);
-            enqueue(db, uuid, "asset.create", payload);
+            upsertLocalAssetRecord(db, uuid);
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -389,38 +516,45 @@ public class LocalApi {
         double newBalance;
         String name;
         String note;
+        String assetUuid;
+        double oldManual;
         db.beginTransaction();
         try {
-            try (Cursor c = db.rawQuery("SELECT name, kind, balance, note FROM assets WHERE id = ?", new String[]{String.valueOf(id)})) {
+            try (Cursor c = db.rawQuery("SELECT name, kind, balance, note, COALESCE(sync_uuid, ''), COALESCE(sync_manual_delta, 0) FROM assets WHERE id = ?", new String[]{String.valueOf(id)})) {
                 if (!c.moveToFirst()) throw new ApiError("资产账户不存在");
                 name = c.getString(0);
                 newKind = in.has("kind") && !trim(in.optString("kind")).isEmpty() ? trim(in.optString("kind")) : c.getString(1);
                 oldBalance = round2(c.getDouble(2));
                 note = in.has("note") ? trim(in.optString("note")) : (c.isNull(3) ? "" : c.getString(3));
+                assetUuid = c.getString(4);
+                oldManual = round2(c.getDouble(5));
+            }
+            if (assetUuid == null || assetUuid.isEmpty()) {
+                assetUuid = UUID.randomUUID().toString();
             }
             newBalance = in.has("balance") ? round2(toDouble(in.opt("balance"), oldBalance)) : oldBalance;
+            double delta = round2(newBalance - oldBalance);
             ContentValues v = new ContentValues();
             v.put("kind", newKind);
             v.put("balance", newBalance);
             v.put("note", note);
+            v.put("sync_uuid", assetUuid);
+            v.put("sync_manual_delta", round2(oldManual + delta));
             db.update("assets", v, "id = ?", new String[]{String.valueOf(id)});
-            if (newBalance != oldBalance) {
+            if (delta != 0) {
                 ContentValues lv = new ContentValues();
                 lv.put("asset_id", id);
                 lv.put("asset_name", name);
-                lv.put("change_amount", round2(newBalance - oldBalance));
+                lv.put("change_amount", delta);
                 lv.put("balance_before", oldBalance);
                 lv.put("balance_after", newBalance);
-                lv.put("reason", "调整资产余额");
+                lv.put("reason", "手动调整余额");
                 lv.put("ref_type", "asset");
                 lv.put("ref_id", id);
                 lv.put("created_at", nowDB());
                 db.insertOrThrow("asset_ledgers", null, lv);
-                JSONObject payload = new JSONObject();
-                payload.put("name", name);
-                payload.put("balance", newBalance);
-                enqueue(db, UUID.randomUUID().toString(), "asset.balance_fix", payload);
             }
+            upsertLocalAssetRecord(db, assetUuid);
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -475,14 +609,16 @@ public class LocalApi {
         o.put("amount", round2(c.getDouble(c.getColumnIndexOrThrow("amount"))));
         o.put("note", c.isNull(c.getColumnIndexOrThrow("note")) ? "" : c.getString(c.getColumnIndexOrThrow("note")));
         o.put("date", c.getString(c.getColumnIndexOrThrow("date")));
+        o.put("time", c.isNull(c.getColumnIndexOrThrow("time")) ? "" : c.getString(c.getColumnIndexOrThrow("time")));
         o.put("created_at", c.isNull(c.getColumnIndexOrThrow("created_at")) ? "" : c.getString(c.getColumnIndexOrThrow("created_at")));
         o.put("sync_uuid", c.isNull(c.getColumnIndexOrThrow("sync_uuid")) ? "" : c.getString(c.getColumnIndexOrThrow("sync_uuid")));
+        o.put("attachments", new JSONArray());
         return o;
     }
 
     private static JSONArray listTransactions(SQLiteDatabase db, String query) throws Exception {
         Map<String, String> q = parseQuery(query);
-        StringBuilder sql = new StringBuilder("SELECT id, kind, category, channel, amount, note, date, created_at, sync_uuid FROM transactions WHERE 1=1");
+        StringBuilder sql = new StringBuilder("SELECT id, kind, category, channel, amount, note, date, COALESCE(time, '') AS time, created_at, sync_uuid FROM transactions WHERE 1=1");
         List<String> args = new ArrayList<>();
         String kind = q.get("kind");
         if (kind != null && !kind.isEmpty() && !"all".equals(kind)) {
@@ -513,18 +649,18 @@ public class LocalApi {
                 args.add(dateKey.length() > 4 ? dateKey.substring(0, 4) : dateKey);
             }
         }
-        sql.append(" ORDER BY date DESC, id DESC");
+        sql.append(" ORDER BY date DESC, COALESCE(time, '') DESC, id DESC");
         JSONArray arr = new JSONArray();
         try (Cursor c = db.rawQuery(sql.toString(), args.toArray(new String[0]))) {
-            while (c.moveToNext()) arr.put(txJson(c));
+            while (c.moveToNext()) arr.put(fillAttachments(db, txJson(c)));
         }
         return arr;
     }
 
     private static JSONObject getTx(SQLiteDatabase db, long id) throws Exception {
-        try (Cursor c = db.rawQuery("SELECT id, kind, category, channel, amount, note, date, created_at, sync_uuid FROM transactions WHERE id = ?", new String[]{String.valueOf(id)})) {
+        try (Cursor c = db.rawQuery("SELECT id, kind, category, channel, amount, note, date, COALESCE(time, '') AS time, created_at, sync_uuid FROM transactions WHERE id = ?", new String[]{String.valueOf(id)})) {
             if (!c.moveToFirst()) throw new ApiError("记录不存在");
-            return txJson(c);
+            return fillAttachments(db, txJson(c));
         }
     }
 
@@ -547,6 +683,9 @@ public class LocalApi {
         String note = trim(in.optString("note"));
         String date = trim(in.optString("date"));
         if (date.isEmpty()) date = today();
+        String timeInput = trim(in.optString("time"));
+        if (LedgerRebuild.normalizeTimeOfDay(timeInput) == null) throw new ApiError("请选择有效记账时间");
+        String txTime = resolveTransactionTime(timeInput, date, "", "");
         JSONObject created;
         db.beginTransaction();
         try {
@@ -560,12 +699,12 @@ public class LocalApi {
             v.put("amount", amount);
             v.put("note", note);
             v.put("date", date);
+            v.put("time", txTime);
             v.put("created_at", now);
             v.put("sync_uuid", uuid);
             long id = db.insertOrThrow("transactions", null, v);
-            adjustAsset(db, channel, kind, amount, false, category, id, note);
-            JSONObject payload = txPayload(kind, category, channel, amount, note, date);
-            enqueue(db, uuid, "transaction.create", payload);
+            LedgerRebuild.rebuildAssetLedgerByName(db, channel);
+            upsertLocalTransactionRecord(db, uuid, "upsert");
             db.setTransactionSuccessful();
             created = getTx(db, id);
         } finally {
@@ -574,7 +713,7 @@ public class LocalApi {
         return created;
     }
 
-    private static JSONObject txPayload(String kind, String category, String channel, double amount, String note, String date) throws Exception {
+    private static JSONObject txPayload(String kind, String category, String channel, double amount, String note, String date, String time) throws Exception {
         JSONObject payload = new JSONObject();
         payload.put("kind", kind);
         payload.put("category", category);
@@ -582,6 +721,7 @@ public class LocalApi {
         payload.put("amount", round2(amount));
         payload.put("note", note == null ? "" : note);
         payload.put("date", date);
+        payload.put("time", time == null ? "" : time);
         return payload;
     }
 
@@ -597,14 +737,15 @@ public class LocalApi {
             String note = trim(in.optString("note"));
             String date = trim(in.optString("date"));
             if (date.isEmpty()) date = old.optString("date");
+            String timeInput = trim(in.optString("time"));
+            if (LedgerRebuild.normalizeTimeOfDay(timeInput) == null) throw new ApiError("请选择有效记账时间");
+            String txTime = resolveTransactionTime(timeInput, date, old.optString("time"), old.optString("created_at"));
             validateTx(db, kind, category, channel, amount, date);
             String oldUuid = old.optString("sync_uuid");
             if (oldUuid == null || oldUuid.isEmpty()) {
                 oldUuid = UUID.randomUUID().toString();
             }
-            adjustAsset(db, old.getString("channel"), old.getString("kind"), old.getDouble("amount"), true,
-                    old.getString("category"), id, old.getString("note"));
-            adjustAsset(db, channel, kind, amount, false, category, id, note);
+            String oldChannel = old.getString("channel");
             ContentValues v = new ContentValues();
             v.put("kind", kind);
             v.put("category", category);
@@ -612,9 +753,11 @@ public class LocalApi {
             v.put("amount", amount);
             v.put("note", note);
             v.put("date", date);
+            v.put("time", txTime);
             v.put("sync_uuid", oldUuid);
             db.update("transactions", v, "id = ?", new String[]{String.valueOf(id)});
-            enqueue(db, oldUuid, "transaction.update", txPayload(kind, category, channel, amount, note, date));
+            LedgerRebuild.rebuildAssetLedgersForNames(db, oldChannel, channel);
+            upsertLocalTransactionRecord(db, oldUuid, "upsert");
             db.setTransactionSuccessful();
             updated = getTx(db, id);
         } finally {
@@ -623,21 +766,24 @@ public class LocalApi {
         return updated;
     }
 
-    private static JSONObject deleteTransaction(SQLiteDatabase db, long id) throws Exception {
+    private static JSONObject deleteTransaction(Context ctx, SQLiteDatabase db, long id) throws Exception {
+        List<String> storedFiles = new ArrayList<>();
         db.beginTransaction();
         try {
             JSONObject old = getTx(db, id);
             String uuid = old.optString("sync_uuid");
             if (uuid == null || uuid.isEmpty()) uuid = UUID.randomUUID().toString();
-            adjustAsset(db, old.getString("channel"), old.getString("kind"), old.getDouble("amount"), true,
-                    old.getString("category"), id, old.getString("note"));
+            String oldChannel = old.getString("channel");
+            storedFiles.addAll(storedNamesForTx(db, id));
+            db.delete("transaction_attachments", "transaction_id = ?", new String[]{String.valueOf(id)});
             db.delete("transactions", "id = ?", new String[]{String.valueOf(id)});
-            enqueue(db, uuid, "transaction.delete", txPayload(old.getString("kind"), old.getString("category"),
-                    old.getString("channel"), old.getDouble("amount"), old.getString("note"), old.getString("date")));
+            LedgerRebuild.rebuildAssetLedgerByName(db, oldChannel);
+            upsertLocalTransactionRecord(db, uuid, "delete");
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
         }
+        cleanupStoredFiles(ctx, storedFiles);
         JSONObject o = new JSONObject();
         o.put("ok", true);
         return o;
@@ -757,6 +903,738 @@ public class LocalApi {
         return map;
     }
 
+    // ---------- 双端同步记录表（Android 端） ----------
+
+    static String normTime(String s) {
+        if (s == null) return nowDB();
+        s = s.trim().replace('T', ' ');
+        if (s.isEmpty()) return nowDB();
+        return s.length() >= 19 ? s.substring(0, 19) : s;
+    }
+
+    static JSONObject buildTxSyncPayload(SQLiteDatabase db, String txUuid) throws Exception {
+        try (Cursor c = db.rawQuery("SELECT kind, category, channel, amount, COALESCE(note, ''), date, COALESCE(time, ''), COALESCE(created_at, ''), sync_uuid FROM transactions WHERE sync_uuid = ? LIMIT 1", new String[]{txUuid})) {
+            if (!c.moveToFirst()) return null;
+            String createdAt = normTime(c.getString(7));
+            String txTime = LedgerRebuild.normalizeTimeOfDay(c.getString(6));
+            if (txTime == null || txTime.isEmpty()) txTime = LedgerRebuild.timePartFromCreated(createdAt);
+            JSONObject p = new JSONObject();
+            p.put("sync_uuid", txUuid);
+            p.put("kind", c.getString(0));
+            p.put("category", c.getString(1));
+            p.put("channel", c.getString(2));
+            p.put("amount", round2(c.getDouble(3)));
+            p.put("note", c.getString(4));
+            p.put("date", c.getString(5));
+            p.put("time", txTime);
+            p.put("created_at", createdAt);
+            JSONArray arr = new JSONArray();
+            try (Cursor ac = db.rawQuery("SELECT COALESCE(sync_uuid, ''), file_name, COALESCE(mime_type, ''), COALESCE(size, 0), COALESCE(created_at, '') FROM transaction_attachments WHERE transaction_id = (SELECT id FROM transactions WHERE sync_uuid = ?) ORDER BY id", new String[]{txUuid})) {
+                while (ac.moveToNext()) {
+                    String au = ac.getString(0);
+                    if (au == null || au.trim().isEmpty()) continue;
+                    JSONObject a = new JSONObject();
+                    a.put("attachment_uuid", au);
+                    a.put("file_name", ac.getString(1));
+                    a.put("mime_type", ac.getString(2));
+                    a.put("size", ac.getLong(3));
+                    a.put("created_at", normTime(ac.getString(4)));
+                    arr.put(a);
+                }
+            }
+            p.put("attachments", arr);
+            return p;
+        }
+    }
+
+    static JSONObject buildAssetSyncPayload(SQLiteDatabase db, String assetUuid) throws Exception {
+        try (Cursor c = db.rawQuery("SELECT name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), sync_uuid, COALESCE(sync_opening_balance, balance), COALESCE(sync_manual_delta, 0) FROM assets WHERE sync_uuid = ? LIMIT 1", new String[]{assetUuid})) {
+            if (!c.moveToFirst()) return null;
+            JSONObject p = new JSONObject();
+            p.put("sync_uuid", assetUuid);
+            p.put("name", c.getString(0));
+            p.put("kind", c.getString(1));
+            p.put("balance", round2(c.getDouble(2)));
+            p.put("note", c.getString(3));
+            p.put("created_at", normTime(c.getString(4)));
+            p.put("opening_balance", round2(c.getDouble(6)));
+            p.put("manual_delta", round2(c.getDouble(7)));
+            return p;
+        }
+    }
+
+    static void upsertLocalSyncRecord(SQLiteDatabase db, String entityType, String entityUuid, String action, JSONObject payload) throws Exception {
+        if (entityUuid == null || entityUuid.trim().isEmpty()) return;
+        ContentValues v = new ContentValues();
+        v.put("entity_type", entityType);
+        v.put("entity_uuid", entityUuid);
+        v.put("action", action);
+        v.put("op_uuid", UUID.randomUUID().toString());
+        v.put("payload_json", payload == null ? new JSONObject().put("sync_uuid", entityUuid).toString() : payload.toString());
+        v.put("pending", 1);
+        v.put("updated_at", nowDB());
+        db.insertWithOnConflict("sync_records", null, v, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    static void upsertLocalTransactionRecord(SQLiteDatabase db, String txUuid, String action) throws Exception {
+        if (txUuid == null || txUuid.trim().isEmpty()) return;
+        if ("delete".equals(action)) {
+            JSONObject p = new JSONObject();
+            p.put("sync_uuid", txUuid);
+            upsertLocalSyncRecord(db, "transaction", txUuid, "delete", p);
+            return;
+        }
+        JSONObject p = buildTxSyncPayload(db, txUuid);
+        if (p != null) upsertLocalSyncRecord(db, "transaction", txUuid, "upsert", p);
+    }
+
+    static void upsertLocalAssetRecord(SQLiteDatabase db, String assetUuid) throws Exception {
+        JSONObject p = buildAssetSyncPayload(db, assetUuid);
+        if (p != null) upsertLocalSyncRecord(db, "asset", assetUuid, "upsert", p);
+    }
+
+    static void renameTxPayloadChannels(SQLiteDatabase db, String oldName, String newName) {
+        if (oldName == null || newName == null || oldName.equals(newName)) return;
+        try (Cursor c = db.rawQuery("SELECT entity_uuid, payload_json FROM sync_records WHERE entity_type = 'transaction' AND action = 'upsert'", null)) {
+            List<String[]> updates = new ArrayList<>();
+            while (c.moveToNext()) {
+                try {
+                    JSONObject p = new JSONObject(c.getString(1));
+                    if (oldName.equals(p.optString("channel", ""))) {
+                        p.put("channel", newName);
+                        updates.add(new String[]{c.getString(0), p.toString()});
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            for (String[] u : updates) {
+                ContentValues v = new ContentValues();
+                v.put("payload_json", u[1]);
+                db.update("sync_records", v, "entity_type = 'transaction' AND entity_uuid = ?", new String[]{u[0]});
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    static void seedBaselineSyncRecords(SQLiteDatabase db) {
+        try {
+            db.beginTransaction();
+            try {
+                // 1) 老旧资产基线 = 当前余额 - 现存明细累计影响
+                List<long[]> missingOpening = new ArrayList<>();
+                List<String> names = new ArrayList<>();
+                try (Cursor c = db.rawQuery("SELECT id, name, balance, sync_opening_balance FROM assets ORDER BY id", null)) {
+                    while (c.moveToNext()) {
+                        if (!c.isNull(3)) continue;
+                        long id = c.getLong(0);
+                        String name = c.getString(1);
+                        double balance = c.getDouble(2);
+                        double sum = 0;
+                        try (Cursor tc = db.rawQuery("SELECT kind, amount FROM transactions WHERE channel = ? AND COALESCE(sync_derived, 0) = 0", new String[]{name})) {
+                            while (tc.moveToNext()) {
+                                double amt = tc.getDouble(1);
+                                sum += "income".equals(tc.getString(0)) ? amt : -amt;
+                            }
+                        }
+                        double opening = round2(balance - round2(sum));
+                        ContentValues av = new ContentValues();
+                        av.put("sync_opening_balance", opening);
+                        av.put("sync_manual_delta", 0.0);
+                        db.update("assets", av, "id = ?", new String[]{String.valueOf(id)});
+                        missingOpening.add(new long[]{id});
+                        names.add(name);
+                    }
+                }
+                // 2) 资产基线记录
+                List<String> assetUuids = new ArrayList<>();
+                try (Cursor c = db.rawQuery("SELECT COALESCE(sync_uuid, '') FROM assets", null)) {
+                    while (c.moveToNext()) {
+                        String u = c.getString(0);
+                        if (u != null && !u.isEmpty()) assetUuids.add(u);
+                    }
+                }
+                for (String u : assetUuids) {
+                    int count = 0;
+                    try (Cursor c = db.rawQuery("SELECT COUNT(1) FROM sync_records WHERE entity_type = 'asset' AND entity_uuid = ?", new String[]{u})) {
+                        if (c.moveToFirst()) count = c.getInt(0);
+                    }
+                    if (count > 0) continue;
+                    JSONObject p = buildAssetSyncPayload(db, u);
+                    if (p == null) continue;
+                    ContentValues v = new ContentValues();
+                    v.put("entity_type", "asset");
+                    v.put("entity_uuid", u);
+                    v.put("action", "upsert");
+                    v.put("op_uuid", "base:asset:" + u);
+                    v.put("payload_json", p.toString());
+                    v.put("pending", 0);
+                    v.put("updated_at", nowDB());
+                    db.insertWithOnConflict("sync_records", null, v, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+                // 3) 明细基线记录（跳过转账手续费派生明细）
+                List<String> txUuids = new ArrayList<>();
+                try (Cursor c = db.rawQuery("SELECT sync_uuid FROM transactions WHERE sync_uuid IS NOT NULL AND TRIM(sync_uuid) != '' AND COALESCE(sync_derived, 0) = 0", null)) {
+                    while (c.moveToNext()) txUuids.add(c.getString(0));
+                }
+                for (String u : txUuids) {
+                    int count = 0;
+                    try (Cursor c = db.rawQuery("SELECT COUNT(1) FROM sync_records WHERE entity_type = 'transaction' AND entity_uuid = ?", new String[]{u})) {
+                        if (c.moveToFirst()) count = c.getInt(0);
+                    }
+                    if (count > 0) continue;
+                    JSONObject p = buildTxSyncPayload(db, u);
+                    if (p == null) continue;
+                    ContentValues v = new ContentValues();
+                    v.put("entity_type", "transaction");
+                    v.put("entity_uuid", u);
+                    v.put("action", "upsert");
+                    v.put("op_uuid", "base:transaction:" + u);
+                    v.put("payload_json", p.toString());
+                    v.put("pending", 0);
+                    v.put("updated_at", nowDB());
+                    db.insertWithOnConflict("sync_records", null, v, SQLiteDatabase.CONFLICT_REPLACE);
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    static JSONArray exportSyncRecords(Context ctx) throws Exception {
+        JSONArray arr = new JSONArray();
+        try (SQLiteDatabase db = open(ctx);
+             Cursor c = db.rawQuery("SELECT entity_type, entity_uuid, action, op_uuid, payload_json, pending, COALESCE(updated_at, '') FROM sync_records ORDER BY entity_type, entity_uuid", null)) {
+            while (c.moveToNext()) {
+                JSONObject o = new JSONObject();
+                o.put("entity_type", c.getString(0));
+                o.put("entity_uuid", c.getString(1));
+                o.put("action", c.getString(2));
+                o.put("op_uuid", c.getString(3));
+                try {
+                    o.put("payload", new JSONObject(c.getString(4)));
+                } catch (Exception e) {
+                    o.put("payload", new JSONObject());
+                }
+                o.put("pending", c.getInt(5) != 0);
+                o.put("updated_at", c.getString(6));
+                arr.put(o);
+            }
+        }
+        return arr;
+    }
+
+    static JSONArray syncConflicts(Context ctx) {
+        JSONArray arr = new JSONArray();
+        try (SQLiteDatabase db = open(ctx);
+             Cursor c = db.rawQuery("SELECT entity_type, entity_uuid, COALESCE(pc_action, ''), COALESCE(pc_op_uuid, ''), COALESCE(pc_payload, '{}'), COALESCE(android_action, ''), COALESCE(android_op_uuid, ''), COALESCE(android_payload, '{}'), COALESCE(pc_summary, ''), COALESCE(android_summary, ''), COALESCE(resolution, ''), COALESCE(detected_at, '') FROM sync_conflicts ORDER BY detected_at, entity_type, entity_uuid", null)) {
+            while (c.moveToNext()) {
+                JSONObject o = new JSONObject();
+                o.put("entity_type", c.getString(0));
+                o.put("entity_uuid", c.getString(1));
+                o.put("pc_action", c.getString(2));
+                o.put("pc_op_uuid", c.getString(3));
+                try { o.put("pc_payload", new JSONObject(c.getString(4))); } catch (Exception e) { o.put("pc_payload", new JSONObject()); }
+                o.put("android_action", c.getString(5));
+                o.put("android_op_uuid", c.getString(6));
+                try { o.put("android_payload", new JSONObject(c.getString(7))); } catch (Exception e) { o.put("android_payload", new JSONObject()); }
+                o.put("pc_summary", c.getString(8));
+                o.put("android_summary", c.getString(9));
+                o.put("resolution", c.getString(10));
+                o.put("detected_at", c.getString(11));
+                arr.put(o);
+            }
+        } catch (Exception ignored) {
+        }
+        return arr;
+    }
+
+    static void insertLedgerAndroid(SQLiteDatabase db, long assetId, String assetName, double change, double before, double after, String reason, String refType, Long refId) {
+        ContentValues lv = new ContentValues();
+        lv.put("asset_id", assetId);
+        lv.put("asset_name", assetName);
+        lv.put("change_amount", round2(change));
+        lv.put("balance_before", round2(before));
+        lv.put("balance_after", round2(after));
+        lv.put("reason", reason == null ? "" : reason);
+        lv.put("ref_type", refType == null ? "" : refType);
+        if (refId == null) lv.putNull("ref_id"); else lv.put("ref_id", refId);
+        lv.put("created_at", nowDB());
+        db.insertOrThrow("asset_ledgers", null, lv);
+    }
+
+    static void adjustAssetLedgerAndroid(SQLiteDatabase db, String channel, double delta, String reason, String refType, Long refId) throws Exception {
+        long id;
+        String name;
+        double balance;
+        try (Cursor c = db.rawQuery("SELECT id, name, balance FROM assets WHERE name = ?", new String[]{channel})) {
+            if (!c.moveToFirst()) throw new ApiError("资产账户“" + channel + "”不存在");
+            id = c.getLong(0);
+            name = c.getString(1);
+            balance = c.getDouble(2);
+        }
+        double before = round2(balance);
+        delta = round2(delta);
+        double after = round2(before + delta);
+        ContentValues av = new ContentValues();
+        av.put("balance", after);
+        db.update("assets", av, "id = ?", new String[]{String.valueOf(id)});
+        insertLedgerAndroid(db, id, name, delta, before, after, reason, refType, refId);
+    }
+
+    static void reconcileRemoteAttachmentsAndroid(Context ctx, SQLiteDatabase db, long txId, JSONArray atts, List<File> cleanup) throws Exception {
+        Map<String, Object[]> existing = new HashMap<>();
+        try (Cursor c = db.rawQuery("SELECT id, COALESCE(sync_uuid, ''), COALESCE(stored_name, '') FROM transaction_attachments WHERE transaction_id = ?", new String[]{String.valueOf(txId)})) {
+            while (c.moveToNext()) {
+                String su = c.getString(1);
+                if (su != null && !su.isEmpty()) existing.put(su, new Object[]{c.getLong(0), c.getString(2)});
+            }
+        }
+        Set<String> desired = new HashSet<>();
+        if (atts != null) {
+            for (int i = 0; i < atts.length(); i++) {
+                JSONObject a = atts.optJSONObject(i);
+                if (a == null) continue;
+                String au = trim(a.optString("attachment_uuid"));
+                if (au.isEmpty()) continue;
+                desired.add(au);
+                String name = sanitizeAttachmentName(a.optString("file_name", ""));
+                if (name.isEmpty()) name = "附件";
+                String mime = a.optString("mime_type", "");
+                if (mime == null || mime.trim().isEmpty()) mime = mimeForName(name);
+                long size = a.optLong("size", 0);
+                String created = normTime(a.optString("created_at", ""));
+                Object[] ex = existing.get(au);
+                if (ex != null) {
+                    ContentValues v = new ContentValues();
+                    v.put("file_name", name);
+                    v.put("mime_type", mime);
+                    v.put("size", size);
+                    v.put("created_at", created);
+                    db.update("transaction_attachments", v, "id = ?", new String[]{String.valueOf((Long) ex[0])});
+                } else {
+                    String stored = attachmentSyncStoredName(au, name);
+                    ContentValues v = new ContentValues();
+                    v.put("transaction_id", txId);
+                    v.put("file_name", name);
+                    v.put("stored_name", stored);
+                    v.put("mime_type", mime);
+                    v.put("size", size);
+                    v.put("created_at", created);
+                    v.put("sync_uuid", au);
+                    db.insertOrThrow("transaction_attachments", null, v);
+                }
+            }
+        }
+        for (Map.Entry<String, Object[]> e : existing.entrySet()) {
+            if (desired.contains(e.getKey())) continue;
+            db.delete("transaction_attachments", "id = ?", new String[]{String.valueOf((Long) e.getValue()[0])});
+            String stored = (String) e.getValue()[1];
+            if (stored != null && !stored.isEmpty()) cleanup.add(new File(attachmentsDir(ctx), stored));
+        }
+    }
+
+    static void applyRemoteTransactionAndroid(Context ctx, SQLiteDatabase db, JSONObject rec, List<File> cleanup) throws Exception {
+        String txUuid = rec.optString("entity_uuid", "");
+        String action = rec.optString("action", "upsert");
+        if ("delete".equals(action)) {
+            long id = -1;
+            String oldKind = "", oldCat = "", oldChannel = "", oldNote = "";
+            double oldAmount = 0;
+            try (Cursor c = db.rawQuery("SELECT id, kind, category, channel, amount, COALESCE(note, '') FROM transactions WHERE sync_uuid = ? LIMIT 1", new String[]{txUuid})) {
+                if (!c.moveToFirst()) return;
+                id = c.getLong(0);
+                oldKind = c.getString(1);
+                oldCat = c.getString(2);
+                oldChannel = c.getString(3);
+                oldAmount = c.getDouble(4);
+                oldNote = c.getString(5);
+            }
+            try (Cursor c = db.rawQuery("SELECT stored_name FROM transaction_attachments WHERE transaction_id = ?", new String[]{String.valueOf(id)})) {
+                while (c.moveToNext()) {
+                    String s = c.getString(0);
+                    if (s != null && !s.isEmpty()) cleanup.add(new File(attachmentsDir(ctx), new File(s).getName()));
+                }
+            }
+            db.delete("transaction_attachments", "transaction_id = ?", new String[]{String.valueOf(id)});
+            db.delete("transactions", "id = ?", new String[]{String.valueOf(id)});
+            return;
+        }
+        JSONObject p = rec.optJSONObject("payload");
+        if (p == null) p = new JSONObject(rec.optString("payload", "{}"));
+        String kind = trim(p.optString("kind"));
+        String category = trim(p.optString("category"));
+        String channel = trim(p.optString("channel"));
+        double amount = round2(toDouble(p.opt("amount"), 0));
+        String note = trim(p.optString("note"));
+        String date = trim(p.optString("date"));
+        String created = normTime(p.optString("created_at", ""));
+        String txTime = resolveTransactionTime(p.optString("time", ""), date, "", created);
+        if ((!"income".equals(kind) && !"expense".equals(kind)) || channel.isEmpty() || amount <= 0) {
+            throw new ApiError("明细记录内容不完整");
+        }
+        long id = -1;
+        try (Cursor c = db.rawQuery("SELECT id FROM transactions WHERE sync_uuid = ? LIMIT 1", new String[]{txUuid})) {
+            if (c.moveToFirst()) id = c.getLong(0);
+        }
+        if (id < 0) {
+            ContentValues v = new ContentValues();
+            v.put("kind", kind);
+            v.put("category", category);
+            v.put("channel", channel);
+            v.put("amount", amount);
+            v.put("note", note);
+            v.put("date", date);
+            v.put("time", txTime);
+            v.put("created_at", created);
+            v.put("sync_uuid", txUuid);
+            v.put("sync_derived", 0);
+            id = db.insertOrThrow("transactions", null, v);
+        } else {
+            ContentValues v = new ContentValues();
+            v.put("kind", kind);
+            v.put("category", category);
+            v.put("channel", channel);
+            v.put("amount", amount);
+            v.put("note", note);
+            v.put("date", date);
+            v.put("time", txTime);
+            db.update("transactions", v, "id = ?", new String[]{String.valueOf(id)});
+        }
+        reconcileRemoteAttachmentsAndroid(ctx, db, id, p.optJSONArray("attachments"), cleanup);
+    }
+
+    static void applyRemoteAssetAndroid(SQLiteDatabase db, JSONObject rec, List<File> cleanup) throws Exception {
+        String assetUuid = rec.optString("entity_uuid", "");
+        String action = rec.optString("action", "upsert");
+        if ("delete".equals(action)) {
+            long id = -1;
+            String name = "";
+            try (Cursor c = db.rawQuery("SELECT id, name FROM assets WHERE sync_uuid = ? LIMIT 1", new String[]{assetUuid})) {
+                if (c.moveToFirst()) { id = c.getLong(0); name = c.getString(1); }
+            }
+            if (id < 0) return;
+            int used = 0;
+            try (Cursor c = db.rawQuery("SELECT COUNT(1) FROM transactions WHERE channel = ?", new String[]{name})) {
+                if (c.moveToFirst()) used = c.getInt(0);
+            }
+            if (used > 0) return;
+            db.delete("asset_ledgers", "asset_id = ?", new String[]{String.valueOf(id)});
+            db.delete("assets", "id = ?", new String[]{String.valueOf(id)});
+            return;
+        }
+        JSONObject p = rec.optJSONObject("payload");
+        if (p == null) p = new JSONObject(rec.optString("payload", "{}"));
+        String name = trim(p.optString("name"));
+        if (name.isEmpty()) throw new ApiError("资产名称为空");
+        String kind = trim(p.optString("kind"));
+        if (kind.isEmpty()) kind = inferAssetKind(name);
+        String note = trim(p.optString("note"));
+        String created = normTime(p.optString("created_at", ""));
+        double opening = round2(p.has("opening_balance") ? toDouble(p.opt("opening_balance"), toDouble(p.opt("balance"), 0)) : toDouble(p.opt("balance"), 0));
+        double manual = round2(toDouble(p.opt("manual_delta"), 0));
+        long id = -1;
+        String oldName = "";
+        double oldManual = 0;
+        try (Cursor c = db.rawQuery("SELECT id, name, COALESCE(sync_manual_delta, 0) FROM assets WHERE sync_uuid = ? LIMIT 1", new String[]{assetUuid})) {
+            if (c.moveToFirst()) { id = c.getLong(0); oldName = c.getString(1); oldManual = round2(c.getDouble(2)); }
+        }
+        if (id < 0) {
+            try (Cursor c = db.rawQuery("SELECT 1 FROM assets WHERE name = ?", new String[]{name})) {
+                if (c.moveToFirst()) throw new ApiError("资产账户名称已存在：" + name);
+            }
+            ContentValues v = new ContentValues();
+            v.put("name", name);
+            v.put("kind", kind);
+            v.put("balance", round2(opening + manual));
+            v.put("note", note);
+            v.put("created_at", created);
+            v.put("sync_uuid", assetUuid);
+            v.put("sync_opening_balance", opening);
+            v.put("sync_manual_delta", manual);
+            id = db.insertOrThrow("assets", null, v);
+            insertLedgerAndroid(db, id, name, opening, 0.0, opening, "登记资产初始余额", "asset", id);
+            if (manual != 0) {
+                insertLedgerAndroid(db, id, name, manual, opening, round2(opening + manual), "手动调整余额", "asset", id);
+            }
+            return;
+        }
+        if (!oldName.equals(name)) {
+            try (Cursor c = db.rawQuery("SELECT 1 FROM assets WHERE name = ? AND id != ?", new String[]{name, String.valueOf(id)})) {
+                if (c.moveToFirst()) throw new ApiError("资产账户名称已存在：" + name);
+            }
+        }
+        ContentValues v = new ContentValues();
+        v.put("name", name);
+        v.put("kind", kind);
+        v.put("note", note);
+        v.put("sync_opening_balance", opening);
+        v.put("sync_manual_delta", manual);
+        db.update("assets", v, "id = ?", new String[]{String.valueOf(id)});
+        if (!oldName.equals(name)) {
+            ContentValues tv = new ContentValues();
+            tv.put("channel", name);
+            db.update("transactions", tv, "channel = ?", new String[]{oldName});
+            ContentValues lv = new ContentValues();
+            lv.put("asset_name", name);
+            db.update("asset_ledgers", lv, "asset_id = ?", new String[]{String.valueOf(id)});
+            renameTxPayloadChannels(db, oldName, name);
+        }
+        double delta = round2(manual - oldManual);
+        if (delta != 0) {
+            double balance = 0;
+            try (Cursor c = db.rawQuery("SELECT balance FROM assets WHERE id = ?", new String[]{String.valueOf(id)})) {
+                if (c.moveToFirst()) balance = c.getDouble(0);
+            }
+            double before = round2(balance);
+            double after = round2(before + delta);
+            ContentValues bv = new ContentValues();
+            bv.put("balance", after);
+            db.update("assets", bv, "id = ?", new String[]{String.valueOf(id)});
+            insertLedgerAndroid(db, id, name, delta, before, after, "手动调整余额", "asset", id);
+        }
+    }
+
+    static void applyRemoteTransferAndroid(SQLiteDatabase db, JSONObject rec, List<File> cleanup) throws Exception {
+        if ("delete".equals(rec.optString("action", "upsert"))) return;
+        JSONObject p = rec.optJSONObject("payload");
+        if (p == null) p = new JSONObject(rec.optString("payload", "{}"));
+        String kind = trim(p.optString("kind"));
+        if (!"repayment".equals(kind)) kind = "transfer";
+        String source = trim(p.optString("source_asset"));
+        String target = trim(p.optString("target_asset"));
+        double amount = round2(toDouble(p.opt("amount"), 0));
+        double fee = round2(toDouble(p.opt("fee"), 0));
+        if (source.isEmpty() || target.isEmpty() || source.equals(target) || amount <= 0) throw new ApiError("转账记录内容不完整");
+        String refType, reasonOut, reasonIn, feeReason, feeNotePrefix;
+        if ("transfer".equals(kind)) {
+            refType = "transfer";
+            reasonOut = "资产转账转出：从" + source + "转给" + target;
+            reasonIn = "资产转账转入：收到" + source + "转账";
+            feeReason = "资产转账手续费：从" + source + "转给" + target;
+            feeNotePrefix = "资产转账手续费";
+        } else {
+            refType = "repayment";
+            reasonOut = "还款支出：用" + source + "为" + target + "还款";
+            reasonIn = "还款到账：" + source + "为" + target + "还款";
+            feeReason = "还款手续费：用" + source + "为" + target + "还款";
+            feeNotePrefix = "还款手续费";
+        }
+        String feeTxUuid = trim(p.optString("fee_tx_uuid"));
+        if (fee > 0 && !feeTxUuid.isEmpty()) {
+            long feeId = -1;
+            try (Cursor c = db.rawQuery("SELECT id FROM transactions WHERE sync_uuid = ? LIMIT 1", new String[]{feeTxUuid})) {
+                if (c.moveToFirst()) feeId = c.getLong(0);
+            }
+            if (feeId < 0) {
+                String category = trim(p.optString("fee_category"));
+                if (category.isEmpty()) category = "其他";
+                String note = feeNotePrefix;
+                String pn = trim(p.optString("note"));
+                if (!pn.isEmpty()) note += "；" + pn;
+                String date = trim(p.optString("date"));
+                if (date.isEmpty()) date = today();
+                String created = normTime(p.optString("created_at", ""));
+                String feeTime = resolveTransactionTime("", date, "", created);
+                ContentValues tv = new ContentValues();
+                tv.put("kind", "expense");
+                tv.put("category", category);
+                tv.put("channel", source);
+                tv.put("amount", fee);
+                tv.put("note", note);
+                tv.put("date", date);
+                tv.put("time", feeTime);
+                tv.put("created_at", created);
+                tv.put("sync_uuid", feeTxUuid);
+                tv.put("sync_derived", 1);
+                feeId = db.insertOrThrow("transactions", null, tv);
+                adjustAssetLedgerAndroid(db, source, -fee, feeReason, refType + "_fee", feeId);
+            }
+        }
+        adjustAssetLedgerAndroid(db, source, -amount, reasonOut, refType, null);
+        adjustAssetLedgerAndroid(db, target, amount, reasonIn, refType, null);
+    }
+
+    static void applyRemoteRecordAndroid(Context ctx, SQLiteDatabase db, JSONObject rec, List<File> cleanup) throws Exception {
+        String type = rec.optString("entity_type", "");
+        if ("transaction".equals(type)) applyRemoteTransactionAndroid(ctx, db, rec, cleanup);
+        else if ("asset".equals(type)) applyRemoteAssetAndroid(db, rec, cleanup);
+        else if ("asset_transfer".equals(type)) applyRemoteTransferAndroid(db, rec, cleanup);
+    }
+
+    static void applyAuthoritativeAndroid(SQLiteDatabase db, JSONObject auth) throws Exception {
+        if (auth == null) return;
+        JSONArray assets = auth.optJSONArray("assets");
+        if (assets != null) {
+            for (int i = 0; i < assets.length(); i++) {
+                JSONObject a = assets.optJSONObject(i);
+                if (a == null) continue;
+                String su = a.optString("sync_uuid", "");
+                if (su.isEmpty()) continue;
+                ContentValues v = new ContentValues();
+                v.put("name", a.optString("name"));
+                v.put("kind", a.optString("kind"));
+                v.put("balance", round2(a.optDouble("balance", 0)));
+                v.put("note", a.optString("note", ""));
+                v.put("sync_opening_balance", round2(a.optDouble("opening_balance", a.optDouble("balance", 0))));
+                v.put("sync_manual_delta", round2(a.optDouble("manual_delta", 0)));
+                String created = normTime(a.optString("created_at", ""));
+                int updated = db.update("assets", v, "sync_uuid = ?", new String[]{su});
+                if (updated == 0) {
+                    long sameNameId = -1;
+                    try (Cursor c = db.rawQuery("SELECT id FROM assets WHERE name = ? LIMIT 1", new String[]{a.optString("name")})) {
+                        if (c.moveToFirst()) sameNameId = c.getLong(0);
+                    }
+                    v.put("sync_uuid", su);
+                    v.put("created_at", created);
+                    if (sameNameId > 0) {
+                        db.update("assets", v, "id = ?", new String[]{String.valueOf(sameNameId)});
+                    } else {
+                        db.insertOrThrow("assets", null, v);
+                    }
+                } else if (a.has("created_at")) {
+                    ContentValues cv = new ContentValues();
+                    cv.put("created_at", created);
+                    db.update("assets", cv, "sync_uuid = ?", new String[]{su});
+                }
+            }
+        }
+        JSONArray ledgers = auth.optJSONArray("asset_ledgers");
+        db.delete("asset_ledgers", null, null);
+        if (ledgers != null) {
+            for (int i = 0; i < ledgers.length(); i++) {
+                JSONObject l = ledgers.optJSONObject(i);
+                if (l == null) continue;
+                long assetId = -1;
+                String su = l.optString("asset_sync_uuid", "");
+                if (!su.isEmpty()) {
+                    try (Cursor c = db.rawQuery("SELECT id FROM assets WHERE sync_uuid = ? LIMIT 1", new String[]{su})) {
+                        if (c.moveToFirst()) assetId = c.getLong(0);
+                    }
+                }
+                String assetName = l.optString("asset_name", "");
+                if (assetId < 0 && !assetName.isEmpty()) {
+                    try (Cursor c = db.rawQuery("SELECT id FROM assets WHERE name = ? LIMIT 1", new String[]{assetName})) {
+                        if (c.moveToFirst()) assetId = c.getLong(0);
+                    }
+                }
+                if (assetId < 0) continue;
+                ContentValues v = new ContentValues();
+                v.put("asset_id", assetId);
+                v.put("asset_name", assetName);
+                v.put("change_amount", round2(l.optDouble("change_amount", 0)));
+                v.put("balance_before", round2(l.optDouble("balance_before", 0)));
+                v.put("balance_after", round2(l.optDouble("balance_after", 0)));
+                v.put("reason", l.optString("reason", ""));
+                v.put("ref_type", l.optString("ref_type", ""));
+                if (l.isNull("ref_id") || l.opt("ref_id") == null) v.putNull("ref_id");
+                else v.put("ref_id", l.optLong("ref_id"));
+                v.put("created_at", l.optString("created_at", "").replace('T', ' '));
+                db.insertOrThrow("asset_ledgers", null, v);
+            }
+        }
+        JSONArray ec = auth.optJSONArray("expense_categories");
+        if (ec != null && ec.length() > 0) setMeta(db, "expense_categories", cleanList(ec).toString());
+        JSONArray ic = auth.optJSONArray("income_categories");
+        if (ic != null && ic.length() > 0) setMeta(db, "income_categories", cleanList(ic).toString());
+    }
+
+    static JSONObject applyPcSyncResult(Context ctx, JSONObject resp) throws Exception {
+        JSONObject out = new JSONObject();
+        boolean changed = false;
+        boolean conflictsChanged = false;
+        List<File> cleanup = new ArrayList<>();
+        try (SQLiteDatabase db = open(ctx)) {
+            String oldConflictSig = "";
+            try (Cursor c = db.rawQuery("SELECT COUNT(1), COALESCE(MAX(detected_at), '') FROM sync_conflicts", null)) {
+                if (c.moveToFirst()) oldConflictSig = c.getInt(0) + "|" + c.getString(1);
+            }
+            db.beginTransaction();
+            try {
+                JSONArray toApply = resp.optJSONArray("to_android");
+                if (toApply != null) {
+                    for (int i = 0; i < toApply.length(); i++) {
+                        JSONObject rec = toApply.optJSONObject(i);
+                        if (rec == null) continue;
+                        try {
+                            applyRemoteRecordAndroid(ctx, db, rec, cleanup);
+                            ContentValues v = new ContentValues();
+                            v.put("entity_type", rec.optString("entity_type"));
+                            v.put("entity_uuid", rec.optString("entity_uuid"));
+                            v.put("action", rec.optString("action", "upsert"));
+                            v.put("op_uuid", rec.optString("op_uuid"));
+                            JSONObject payload = rec.optJSONObject("payload");
+                            v.put("payload_json", payload == null ? new JSONObject().toString() : payload.toString());
+                            v.put("pending", 0);
+                            v.put("updated_at", nowDB());
+                            db.insertWithOnConflict("sync_records", null, v, SQLiteDatabase.CONFLICT_REPLACE);
+                            changed = true;
+                        } catch (Exception e) {
+                            Log.w("LocalApi", "apply remote record failed: " + rec.optString("entity_type") + "/" + rec.optString("entity_uuid"), e);
+                        }
+                    }
+                }
+                JSONArray acks = resp.optJSONArray("ack_android");
+                if (acks != null) {
+                    for (int i = 0; i < acks.length(); i++) {
+                        JSONObject a = acks.optJSONObject(i);
+                        if (a == null) continue;
+                        ContentValues v = new ContentValues();
+                        v.put("pending", 0);
+                        db.update("sync_records", v, "entity_type = ? AND entity_uuid = ? AND op_uuid = ?",
+                                new String[]{a.optString("entity_type"), a.optString("entity_uuid"), a.optString("op_uuid")});
+                    }
+                }
+                db.delete("sync_conflicts", null, null);
+                JSONArray conflicts = resp.optJSONArray("conflicts");
+                if (conflicts != null) {
+                    for (int i = 0; i < conflicts.length(); i++) {
+                        JSONObject c = conflicts.optJSONObject(i);
+                        if (c == null) continue;
+                        ContentValues v = new ContentValues();
+                        v.put("entity_type", c.optString("entity_type"));
+                        v.put("entity_uuid", c.optString("entity_uuid"));
+                        v.put("pc_action", c.optString("pc_action"));
+                        v.put("pc_op_uuid", c.optString("pc_op_uuid"));
+                        JSONObject pp = c.optJSONObject("pc_payload");
+                        v.put("pc_payload", pp == null ? "{}" : pp.toString());
+                        v.put("android_action", c.optString("android_action"));
+                        v.put("android_op_uuid", c.optString("android_op_uuid"));
+                        JSONObject ap = c.optJSONObject("android_payload");
+                        v.put("android_payload", ap == null ? "{}" : ap.toString());
+                        v.put("pc_summary", c.optString("pc_summary"));
+                        v.put("android_summary", c.optString("android_summary"));
+                        v.put("resolution", c.optString("resolution"));
+                        v.put("detected_at", c.optString("detected_at"));
+                        db.insertWithOnConflict("sync_conflicts", null, v, SQLiteDatabase.CONFLICT_REPLACE);
+                    }
+                }
+                // 明细同步落地后按记账时间统一重建资产流水，补记/改时间会重算后续流水。
+                LedgerRebuild.rebuildAllAssetLedgers(db);
+                JSONObject auth = resp.optJSONObject("authoritative");
+                if (auth != null) {
+                    applyAuthoritativeAndroid(db, auth);
+                    changed = true;
+                }
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+            String newConflictSig = "";
+            try (Cursor c = db.rawQuery("SELECT COUNT(1), COALESCE(MAX(detected_at), '') FROM sync_conflicts", null)) {
+                if (c.moveToFirst()) newConflictSig = c.getInt(0) + "|" + c.getString(1);
+            }
+            conflictsChanged = !oldConflictSig.equals(newConflictSig);
+        }
+        for (File f : cleanup) {
+            if (f != null && f.exists()) f.delete();
+        }
+        out.put("changed", changed);
+        out.put("conflicts_changed", conflictsChanged);
+        return out;
+    }
+
     // ---------- 同步队列与快照 ----------
 
     static void enqueue(SQLiteDatabase db, String uuid, String type, JSONObject payload) throws Exception {
@@ -774,9 +1652,13 @@ public class LocalApi {
     static JSONObject queueStats(Context ctx) {
         JSONObject o = new JSONObject();
         try (SQLiteDatabase db = open(ctx)) {
-            o.put("pending", countQueue(db, "pending"));
-            o.put("failed", countQueue(db, "failed"));
-            o.put("synced", countQueue(db, "synced"));
+            o.put("pending", countSyncPending(db));
+            o.put("failed", 0);
+            int synced = 0;
+            try (Cursor c = db.rawQuery("SELECT COUNT(*) FROM sync_records WHERE pending = 0", null)) {
+                if (c.moveToFirst()) synced = c.getInt(0);
+            }
+            o.put("synced", synced);
         } catch (Exception e) {
             try {
                 o.put("pending", 0);
@@ -786,6 +1668,14 @@ public class LocalApi {
             }
         }
         return o;
+    }
+
+    private static int countSyncPending(SQLiteDatabase db) {
+        try (Cursor c = db.rawQuery("SELECT COUNT(*) FROM sync_records WHERE pending = 1", null)) {
+            return c.moveToFirst() ? c.getInt(0) : 0;
+        } catch (Exception e) {
+            return 0;
+        }
     }
 
     private static int countQueue(SQLiteDatabase db, String state) {
@@ -846,8 +1736,11 @@ public class LocalApi {
         JSONObject snap = new JSONObject();
         try (SQLiteDatabase db = open(ctx)) {
             JSONArray txns = new JSONArray();
-            try (Cursor c = db.rawQuery("SELECT kind, category, channel, amount, COALESCE(note, ''), date, COALESCE(created_at, ''), COALESCE(sync_uuid, '') FROM transactions ORDER BY date, id", null)) {
+            try (Cursor c = db.rawQuery("SELECT kind, category, channel, amount, COALESCE(note, ''), date, COALESCE(time, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, '') FROM transactions ORDER BY date, COALESCE(time, ''), id", null)) {
                 while (c.moveToNext()) {
+                    String created = c.getString(7);
+                    String txTime = LedgerRebuild.normalizeTimeOfDay(c.getString(6));
+                    if (txTime == null || txTime.isEmpty()) txTime = LedgerRebuild.timePartFromCreated(created);
                     JSONObject t = new JSONObject();
                     t.put("kind", c.getString(0));
                     t.put("category", c.getString(1));
@@ -855,8 +1748,9 @@ public class LocalApi {
                     t.put("amount", round2(c.getDouble(3)));
                     t.put("note", c.getString(4));
                     t.put("date", c.getString(5));
-                    t.put("created_at", c.getString(6));
-                    t.put("sync_uuid", c.getString(7));
+                    t.put("time", txTime);
+                    t.put("created_at", created);
+                    t.put("sync_uuid", c.getString(8));
                     txns.put(t);
                 }
             }
@@ -900,8 +1794,271 @@ public class LocalApi {
             String ic = getMeta(db, "income_categories");
             try { snap.put("expense_categories", ec == null ? new JSONArray() : new JSONArray(ec)); } catch (Exception e) { snap.put("expense_categories", new JSONArray()); }
             try { snap.put("income_categories", ic == null ? new JSONArray() : new JSONArray(ic)); } catch (Exception e) { snap.put("income_categories", new JSONArray()); }
+
+            JSONArray attachments = new JSONArray();
+            try (Cursor c = db.rawQuery(
+                    "SELECT a.sync_uuid, t.sync_uuid, a.file_name, a.mime_type, COALESCE(a.size, 0), COALESCE(a.created_at, '') " +
+                            "FROM transaction_attachments a JOIN transactions t ON t.id = a.transaction_id " +
+                            "WHERE a.sync_uuid IS NOT NULL AND a.sync_uuid != '' AND t.sync_uuid IS NOT NULL AND t.sync_uuid != ''", null)) {
+                while (c.moveToNext()) {
+                    JSONObject a = new JSONObject();
+                    a.put("attachment_uuid", c.getString(0));
+                    a.put("transaction_sync_uuid", c.getString(1));
+                    a.put("file_name", c.getString(2));
+                    a.put("mime_type", c.getString(3));
+                    a.put("size", c.getLong(4));
+                    a.put("created_at", c.getString(5));
+                    attachments.put(a);
+                }
+            }
+            snap.put("attachments", attachments);
         }
         return snap;
+    }
+
+    // 建立连接后按 PC 快照比对本地差异，重新生成待同步队列。
+    // 之前已同步过的历史记录在 sync_queue 中是 synced 状态，不会再次推送；
+    // 当连接的是新 PC / 空账本时，通过快照比对重新创建 asset.create / transaction.create / attachment.add 等待同步事件。
+    static JSONObject rebuildPendingDiff(Context ctx, JSONObject snap) {
+        JSONObject out = new JSONObject();
+        int assetsCreated = 0, txCreated = 0, txUpdated = 0, attachmentsAdded = 0, balancesFixed = 0, preservedCount = 0;
+        try (SQLiteDatabase db = open(ctx)) {
+            db.beginTransaction();
+            try {
+                ensureLocalSyncUuids(db);
+
+                Map<String, JSONObject> pcAssetsByUuid = new HashMap<>();
+                Map<String, JSONObject> pcAssetsByName = new HashMap<>();
+                JSONArray pcAssetArr = snap == null ? null : snap.optJSONArray("assets");
+                if (pcAssetArr != null) {
+                    for (int i = 0; i < pcAssetArr.length(); i++) {
+                        JSONObject a = pcAssetArr.optJSONObject(i);
+                        if (a == null) continue;
+                        String uuid = a.optString("sync_uuid", "");
+                        String name = trim(a.optString("name", ""));
+                        if (!uuid.isEmpty()) pcAssetsByUuid.put(uuid, a);
+                        if (!name.isEmpty()) pcAssetsByName.put(name, a);
+                    }
+                }
+
+                Map<String, JSONObject> pcTxByUuid = new HashMap<>();
+                JSONArray pcTxArr = snap == null ? null : snap.optJSONArray("transactions");
+                if (pcTxArr != null) {
+                    for (int i = 0; i < pcTxArr.length(); i++) {
+                        JSONObject t = pcTxArr.optJSONObject(i);
+                        if (t == null) continue;
+                        String uuid = t.optString("sync_uuid", "");
+                        if (!uuid.isEmpty()) pcTxByUuid.put(uuid, t);
+                    }
+                }
+
+                Set<String> pcAttachmentUuids = new HashSet<>();
+                JSONArray pcAttArr = snap == null ? null : snap.optJSONArray("attachments");
+                boolean pcAttachmentInfo = pcAttArr != null;
+                if (pcAttArr != null) {
+                    for (int i = 0; i < pcAttArr.length(); i++) {
+                        JSONObject a = pcAttArr.optJSONObject(i);
+                        if (a == null) continue;
+                        String uuid = a.optString("attachment_uuid", "");
+                        if (!uuid.isEmpty()) pcAttachmentUuids.add(uuid);
+                    }
+                }
+
+                // 保留尚未同步的删除/转账事件，其余队列记录按差异重新生成。
+                List<Object[]> preserved = new ArrayList<>();
+                try (Cursor c = db.rawQuery(
+                        "SELECT uuid, type, occurred_at, payload_json FROM sync_queue " +
+                                "WHERE state = 'pending' AND type IN ('transaction.delete','attachment.delete','asset.transfer') ORDER BY id", null)) {
+                    while (c.moveToNext()) {
+                        preserved.add(new Object[]{c.getString(0), c.getString(1), c.getString(2), c.getString(3)});
+                    }
+                }
+                db.delete("sync_queue", null, null);
+                for (Object[] row : preserved) {
+                    insertQueueRaw(db, (String) row[0], (String) row[1], (String) row[2], (String) row[3]);
+                }
+                preservedCount = preserved.size();
+
+                // 读取本地明细，与 PC 快照按 sync_uuid 比对。
+                List<JSONObject> localTxns = new ArrayList<>();
+                try (Cursor c = db.rawQuery(
+                        "SELECT kind, category, channel, amount, COALESCE(note, ''), date, COALESCE(time, ''), COALESCE(sync_uuid, '') FROM transactions ORDER BY id", null)) {
+                    while (c.moveToNext()) {
+                        JSONObject t = new JSONObject();
+                        t.put("kind", c.getString(0));
+                        t.put("category", c.getString(1));
+                        t.put("channel", c.getString(2));
+                        t.put("amount", round2(c.getDouble(3)));
+                        t.put("note", c.getString(4));
+                        t.put("date", c.getString(5));
+                        String txTime = LedgerRebuild.normalizeTimeOfDay(c.getString(6));
+                        t.put("time", txTime == null ? "" : txTime);
+                        t.put("sync_uuid", c.getString(7));
+                        localTxns.add(t);
+                    }
+                }
+                List<Object[]> txEvents = new ArrayList<>();
+                Map<String, Double> balanceDelta = new HashMap<>();
+                for (JSONObject t : localTxns) {
+                    String uuid = t.optString("sync_uuid", "");
+                    if (uuid.isEmpty()) continue;
+                    String kind = t.optString("kind", "");
+                    String category = t.optString("category", "");
+                    String channel = t.optString("channel", "");
+                    double amount = round2(t.optDouble("amount", 0));
+                    String note = t.optString("note", "");
+                    String date = t.optString("date", "");
+                    String txTime = t.optString("time", "");
+                    JSONObject pc = pcTxByUuid.get(uuid);
+                    if (pc == null) {
+                        txEvents.add(new Object[]{uuid, "transaction.create", txPayload(kind, category, channel, amount, note, date, txTime)});
+                        txCreated++;
+                        addBalanceDelta(balanceDelta, channel, txDelta(kind, amount));
+                    } else if (!sameLocalPcTx(t, pc)) {
+                        txEvents.add(new Object[]{uuid, "transaction.update", txPayload(kind, category, channel, amount, note, date, txTime)});
+                        txUpdated++;
+                        String oldChannel = trim(pc.optString("channel", ""));
+                        double oldDelta = txDelta(pc.optString("kind", ""), pc.optDouble("amount", 0));
+                        double newDelta = txDelta(kind, amount);
+                        if (oldChannel.equals(channel)) {
+                            addBalanceDelta(balanceDelta, channel, newDelta - oldDelta);
+                        } else {
+                            addBalanceDelta(balanceDelta, oldChannel, -oldDelta);
+                            addBalanceDelta(balanceDelta, channel, newDelta);
+                        }
+                    }
+                }
+
+                // 资产差异：缺失账户生成 asset.create（初始余额按待同步明细倒推，避免与 transaction.create 重复加减）；
+                // PC 已有账户但预计余额与本地不一致时，最后补一条 asset.balance_fix。
+                List<Object[]> assetEvents = new ArrayList<>();
+                List<Object[]> balanceFixEvents = new ArrayList<>();
+                try (Cursor c = db.rawQuery(
+                        "SELECT name, kind, balance, COALESCE(note, ''), COALESCE(sync_uuid, '') FROM assets ORDER BY id", null)) {
+                    while (c.moveToNext()) {
+                        String name = c.getString(0);
+                        String kind = c.getString(1);
+                        double balance = round2(c.getDouble(2));
+                        String note = c.getString(3);
+                        String uuid = c.getString(4);
+                        JSONObject pc = pcAssetsByUuid.get(uuid);
+                        if (pc == null) pc = pcAssetsByName.get(name);
+                        double delta = balanceDelta.containsKey(name) ? balanceDelta.get(name) : 0;
+                        if (pc == null) {
+                            JSONObject payload = new JSONObject();
+                            payload.put("name", name);
+                            payload.put("kind", kind);
+                            payload.put("balance", round2(balance - delta));
+                            payload.put("note", note);
+                            assetEvents.add(new Object[]{uuid, "asset.create", payload});
+                            assetsCreated++;
+                            if (!preserved.isEmpty()) {
+                                JSONObject fix = new JSONObject();
+                                fix.put("name", name);
+                                fix.put("balance", balance);
+                                balanceFixEvents.add(new Object[]{UUID.randomUUID().toString(), "asset.balance_fix", fix});
+                                balancesFixed++;
+                            }
+                        } else {
+                            double projected = round2(pc.optDouble("balance", 0) + delta);
+                            if (Math.abs(projected - balance) >= 0.005) {
+                                JSONObject payload = new JSONObject();
+                                payload.put("name", name);
+                                payload.put("balance", balance);
+                                balanceFixEvents.add(new Object[]{UUID.randomUUID().toString(), "asset.balance_fix", payload});
+                                balancesFixed++;
+                            }
+                        }
+                    }
+                }
+
+                // 附件差异：PC 快照中没有的附件重新生成 attachment.add。
+                List<Object[]> attachmentEvents = new ArrayList<>();
+                try (Cursor c = db.rawQuery(
+                        "SELECT a.sync_uuid, t.sync_uuid, a.file_name, a.mime_type, COALESCE(a.size, 0), COALESCE(a.created_at, '') " +
+                                "FROM transaction_attachments a JOIN transactions t ON t.id = a.transaction_id " +
+                                "WHERE a.sync_uuid IS NOT NULL AND a.sync_uuid != '' AND t.sync_uuid IS NOT NULL AND t.sync_uuid != '' ORDER BY a.id", null)) {
+                    while (c.moveToNext()) {
+                        String attUuid = c.getString(0);
+                        String txUuid = c.getString(1);
+                        if (pcAttachmentInfo && pcAttachmentUuids.contains(attUuid)) continue;
+                        JSONObject payload = attachmentPayload(attUuid, txUuid, c.getString(2), c.getString(3), c.getLong(4), c.getString(5));
+                        attachmentEvents.add(new Object[]{attUuid, "attachment.add", payload});
+                        attachmentsAdded++;
+                    }
+                }
+
+                for (Object[] e : assetEvents) enqueue(db, (String) e[0], (String) e[1], (JSONObject) e[2]);
+                for (Object[] e : txEvents) enqueue(db, (String) e[0], (String) e[1], (JSONObject) e[2]);
+                for (Object[] e : attachmentEvents) enqueue(db, (String) e[0], (String) e[1], (JSONObject) e[2]);
+                for (Object[] e : balanceFixEvents) enqueue(db, (String) e[0], (String) e[1], (JSONObject) e[2]);
+
+                db.setTransactionSuccessful();
+                out.put("ok", true);
+                out.put("assets_created", assetsCreated);
+                out.put("transactions_created", txCreated);
+                out.put("transactions_updated", txUpdated);
+                out.put("attachments_added", attachmentsAdded);
+                out.put("balances_fixed", balancesFixed);
+                out.put("preserved_pending", preservedCount);
+            } finally {
+                db.endTransaction();
+            }
+        } catch (Exception e) {
+            try {
+                out.put("ok", false);
+                out.put("message", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+            } catch (Exception ignored) {
+            }
+        }
+        return out;
+    }
+
+    private static void ensureLocalSyncUuids(SQLiteDatabase db) {
+        for (String table : new String[]{"assets", "transactions", "transaction_attachments"}) {
+            List<Long> ids = new ArrayList<>();
+            try (Cursor c = db.rawQuery("SELECT id FROM " + table + " WHERE sync_uuid IS NULL OR sync_uuid = ''", null)) {
+                while (c.moveToNext()) ids.add(c.getLong(0));
+            }
+            for (Long id : ids) {
+                ContentValues v = new ContentValues();
+                v.put("sync_uuid", UUID.randomUUID().toString());
+                db.update(table, v, "id = ?", new String[]{String.valueOf(id)});
+            }
+        }
+    }
+
+    private static boolean sameLocalPcTx(JSONObject local, JSONObject pc) {
+        return trim(local.optString("kind", "")).equals(trim(pc.optString("kind", "")))
+                && trim(local.optString("category", "")).equals(trim(pc.optString("category", "")))
+                && trim(local.optString("channel", "")).equals(trim(pc.optString("channel", "")))
+                && Math.abs(round2(local.optDouble("amount", 0)) - round2(pc.optDouble("amount", 0))) < 0.005
+                && trim(local.optString("note", "")).equals(trim(pc.optString("note", "")))
+                && trim(local.optString("date", "")).equals(trim(pc.optString("date", "")))
+                && trim(local.optString("time", "")).equals(trim(pc.optString("time", "")));
+    }
+
+    private static double txDelta(String kind, double amount) {
+        double a = round2(amount);
+        return "income".equals(trim(kind)) ? a : -a;
+    }
+
+    private static void addBalanceDelta(Map<String, Double> map, String channel, double delta) {
+        if (channel == null || channel.isEmpty()) return;
+        double cur = map.containsKey(channel) ? map.get(channel) : 0;
+        map.put(channel, round2(cur + delta));
+    }
+
+    private static void insertQueueRaw(SQLiteDatabase db, String uuid, String type, String occurredAt, String payloadJson) {
+        ContentValues v = new ContentValues();
+        v.put("uuid", uuid);
+        v.put("type", type);
+        v.put("occurred_at", occurredAt == null || occurredAt.isEmpty() ? nowISO() : occurredAt);
+        v.put("payload_json", payloadJson == null || payloadJson.isEmpty() ? "{}" : payloadJson);
+        v.put("state", "pending");
+        v.put("note", "");
+        v.put("created_at", nowDB());
+        db.insertOrThrow("sync_queue", null, v);
     }
 
     // 从 Android 端初始化到 PC 成功后，本地队列数据已全部进入 PC，标记为已同步避免再次重推。
@@ -915,14 +2072,56 @@ public class LocalApi {
         }
     }
 
-    static void applySnapshot(Context ctx, JSONObject snap) throws Exception {
+    static void resetSyncBaselineAfterSnapshot(Context ctx) {
         try (SQLiteDatabase db = open(ctx)) {
             db.beginTransaction();
             try {
+                db.delete("sync_records", null, null);
+                db.delete("sync_conflicts", null, null);
+                db.setTransactionSuccessful();
+            } finally {
+                db.endTransaction();
+            }
+            setMeta(db, "sync_baseline_version", null);
+            seedBaselineSyncRecords(db);
+            setMeta(db, "sync_baseline_version", "1");
+        } catch (Exception ignored) {
+        }
+    }
+
+    static int pendingCount(Context ctx) {
+        try (SQLiteDatabase db = open(ctx)) {
+            return countSyncPending(db);
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    static void applySnapshot(Context ctx, JSONObject snap) throws Exception {
+        try (SQLiteDatabase db = open(ctx)) {
+            List<String> oldStoredFiles = allStoredAttachmentNames(db);
+            Map<String, String> existingAttachmentByUuid = new TreeMap<>();
+            try (Cursor c = db.rawQuery("SELECT COALESCE(sync_uuid, ''), stored_name FROM transaction_attachments", null)) {
+                while (c.moveToNext()) {
+                    String su = c.getString(0);
+                    String stored = c.getString(1);
+                    if (su != null && !su.isEmpty() && stored != null && !stored.isEmpty()) {
+                        existingAttachmentByUuid.put(su, new File(stored).getName());
+                    }
+                }
+            }
+            Set<String> usedStored = new HashSet<>();
+            File attachDir = attachmentsDir(ctx);
+            db.beginTransaction();
+            try {
+                db.delete("transaction_attachments", null, null);
                 db.delete("transactions", null, null);
                 db.delete("asset_ledgers", null, null);
                 db.delete("assets", null, null);
-                db.delete("sync_queue", "state != 'failed'", null);
+                // 以 PC 端快照为准全量覆盖：连同待同步/失败队列一起清空，避免旧事件再次回推造成重复。
+                db.delete("sync_queue", null, null);
+                db.delete("sync_records", null, null);
+                db.delete("sync_conflicts", null, null);
 
                 JSONArray assets = snap.optJSONArray("assets");
                 Map<String, Long> nameToId = new TreeMap<>();
@@ -964,6 +2163,7 @@ public class LocalApi {
                 }
 
                 JSONArray txns = snap.optJSONArray("transactions");
+                Map<String, Long> txIdBySyncUuid = new TreeMap<>();
                 if (txns != null) {
                     for (int i = 0; i < txns.length(); i++) {
                         JSONObject t = txns.getJSONObject(i);
@@ -973,10 +2173,58 @@ public class LocalApi {
                         v.put("channel", t.optString("channel"));
                         v.put("amount", round2(t.optDouble("amount", 0)));
                         v.put("note", t.optString("note", ""));
-                        v.put("date", t.optString("date"));
-                        v.put("created_at", t.optString("created_at", ""));
-                        v.put("sync_uuid", t.optString("sync_uuid", ""));
-                        db.insertOrThrow("transactions", null, v);
+                        String txDate = t.optString("date");
+                        String txCreated = t.optString("created_at", "");
+                        String txTime = resolveTransactionTime(t.optString("time", ""), txDate, "", txCreated);
+                        v.put("date", txDate);
+                        v.put("time", txTime);
+                        v.put("created_at", txCreated);
+                        String su = t.optString("sync_uuid", "");
+                        v.put("sync_uuid", su);
+                        long id = db.insertOrThrow("transactions", null, v);
+                        if (!su.isEmpty()) txIdBySyncUuid.put(su, id);
+                    }
+                }
+                // 以明细记账时间校准 PC 快照中的资产流水链，确保补记/改时间后的余额一致。
+                LedgerRebuild.rebuildAllAssetLedgers(db);
+
+                // 恢复 PC 端附件元数据：优先复用本地已有的同 uuid 文件，新附件使用确定性文件名。
+                JSONArray atts = snap.optJSONArray("attachments");
+                if (atts != null && atts.length() > 0) {
+                    for (int i = 0; i < atts.length(); i++) {
+                        JSONObject a = atts.optJSONObject(i);
+                        if (a == null) continue;
+                        String attUuid = a.optString("attachment_uuid", "");
+                        String txUuid = a.optString("transaction_sync_uuid", "");
+                        if (attUuid.isEmpty() || txUuid.isEmpty()) continue;
+                        Long txId = txIdBySyncUuid.get(txUuid);
+                        if (txId == null) continue;
+                        String name = sanitizeAttachmentName(a.optString("file_name", ""));
+                        if (name.isEmpty()) name = "附件";
+                        String stored = existingAttachmentByUuid.get(attUuid);
+                        File file = stored == null ? null : new File(attachDir, stored);
+                        if (file == null || !file.isFile()) {
+                            stored = attachmentSyncStoredName(attUuid, name);
+                            file = new File(attachDir, stored);
+                        }
+                        if (!file.isFile()) continue; // 文件尚未下载成功时跳过，避免产生打不开的附件记录
+                        String storedName = file.getName();
+                        String mime = a.optString("mime_type", "");
+                        if (mime == null || mime.trim().isEmpty()) mime = mimeForName(name);
+                        long size = a.optLong("size", 0);
+                        if (size <= 0) size = file.length();
+                        String createdAt = a.optString("created_at", "");
+                        if (createdAt == null || createdAt.isEmpty()) createdAt = nowDB();
+                        ContentValues v = new ContentValues();
+                        v.put("transaction_id", txId);
+                        v.put("file_name", name);
+                        v.put("stored_name", storedName);
+                        v.put("mime_type", mime);
+                        v.put("size", size);
+                        v.put("created_at", createdAt);
+                        v.put("sync_uuid", attUuid);
+                        db.insertOrThrow("transaction_attachments", null, v);
+                        usedStored.add(storedName);
                     }
                 }
 
@@ -989,6 +2237,454 @@ public class LocalApi {
             } finally {
                 db.endTransaction();
             }
+            // 全量快照覆盖后重建双端同步记录基线，避免下一次同步误判。
+            setMeta(db, "sync_baseline_version", null);
+            seedBaselineSyncRecords(db);
+            setMeta(db, "sync_baseline_version", "1");
+            // 仅清理不再被快照引用的旧附件文件，保留复用中的本地文件。
+            if (oldStoredFiles != null) {
+                for (String name : oldStoredFiles) {
+                    if (name == null || name.isEmpty()) continue;
+                    String baseName = new File(name).getName();
+                    if (usedStored.contains(baseName)) continue;
+                    File file = new File(attachDir, baseName);
+                    if (file.exists()) file.delete();
+                }
+            }
+        }
+    }
+
+    // ---------- 明细附件 ----------
+
+    private static File attachmentsDir(Context ctx) {
+        File dir = new File(ctx.getApplicationContext().getFilesDir(), "attachments");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    private static File stagingDir(Context ctx) {
+        File dir = new File(ctx.getApplicationContext().getFilesDir(), "attachment_staging");
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    static String mimeForName(String name) {
+        String ext = "";
+        if (name != null) {
+            int dot = name.lastIndexOf('.');
+            if (dot >= 0 && dot < name.length() - 1) ext = name.substring(dot + 1).toLowerCase(Locale.US);
+        }
+        if (ext.isEmpty()) return "application/octet-stream";
+        try {
+            String m = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (m != null && !m.isEmpty()) return m;
+        } catch (Exception ignored) {
+        }
+        switch (ext) {
+            case "jpg":
+            case "jpeg":
+                return "image/jpeg";
+            case "png":
+                return "image/png";
+            case "gif":
+                return "image/gif";
+            case "webp":
+                return "image/webp";
+            case "bmp":
+                return "image/bmp";
+            case "heic":
+            case "heif":
+                return "image/heic";
+            case "pdf":
+                return "application/pdf";
+            case "txt":
+                return "text/plain";
+            default:
+                return "application/octet-stream";
+        }
+    }
+
+    private static String sanitizeAttachmentName(String name) {
+        if (name == null) return "";
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        if (slash >= 0) name = name.substring(slash + 1);
+        name = name.replaceAll("[\\p{Cntrl}]", "").trim();
+        if (name.isEmpty() || ".".equals(name) || "..".equals(name)) return "";
+        if (name.length() > 200) name = name.substring(0, 200);
+        return name;
+    }
+
+    private static String attachmentExt(String name) {
+        if (name == null) return "";
+        int dot = name.lastIndexOf('.');
+        if (dot < 0 || dot >= name.length() - 1) return "";
+        String ext = name.substring(dot + 1).toLowerCase(Locale.US);
+        if (ext.length() < 1 || ext.length() > 10) return "";
+        for (int i = 0; i < ext.length(); i++) {
+            char ch = ext.charAt(i);
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9'))) return "";
+        }
+        return "." + ext;
+    }
+
+    private static String readTextFile(File file) throws Exception {
+        try (InputStream in = new FileInputStream(file); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static void writeTextFile(File file, String text) throws Exception {
+        try (OutputStream out = new FileOutputStream(file)) {
+            out.write(text.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void copyFile(File src, File dst) throws Exception {
+        try (InputStream in = new FileInputStream(src); OutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+        }
+    }
+
+    private static boolean validStagingId(String id) {
+        return id != null && id.matches("[a-zA-Z0-9-]{8,64}");
+    }
+
+    /**
+     * 把 Android Uri（文件选择器或相机输出）复制到应用内部暂存目录，返回暂存元数据。
+     * 由 MainActivity 在选择文件/拍照回调中调用，随后由 attachStagedFiles 挂到明细上。
+     */
+    static JSONObject stageAttachment(Context ctx, Uri uri, String fallbackName, String fallbackMime) throws Exception {
+        Context app = ctx.getApplicationContext();
+        ContentResolver cr = app.getContentResolver();
+        String displayName = "";
+        long declaredSize = -1;
+        Cursor c = null;
+        try {
+            c = cr.query(uri, new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null);
+            if (c != null && c.moveToFirst()) {
+                int ni = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (ni >= 0 && !c.isNull(ni)) displayName = c.getString(ni);
+                int si = c.getColumnIndex(OpenableColumns.SIZE);
+                if (si >= 0 && !c.isNull(si)) declaredSize = c.getLong(si);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        String name = sanitizeAttachmentName(displayName);
+        if (name.isEmpty()) name = sanitizeAttachmentName(fallbackName);
+        if (name.isEmpty()) name = "附件";
+        String mime = "";
+        try {
+            mime = cr.getType(uri);
+        } catch (Exception ignored) {
+        }
+        if (mime == null || mime.trim().isEmpty()) mime = fallbackMime == null ? "" : fallbackMime.trim();
+        if (mime.isEmpty()) mime = mimeForName(name);
+        if (declaredSize > MAX_ATTACHMENT_BYTES) throw new ApiError("单个附件不能超过 20MB");
+
+        File dir = stagingDir(app);
+        String stagingId = UUID.randomUUID().toString();
+        File bin = new File(dir, stagingId + ".bin");
+        File metaFile = new File(dir, stagingId + ".json");
+        long total = 0;
+        boolean copied = false;
+        try (InputStream in = cr.openInputStream(uri); OutputStream out = new FileOutputStream(bin)) {
+            if (in == null) throw new ApiError("无法读取所选文件");
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > MAX_ATTACHMENT_BYTES) throw new ApiError("单个附件不能超过 20MB");
+                out.write(buf, 0, n);
+            }
+            out.flush();
+            copied = true;
+        } catch (ApiError e) {
+            throw e;
+        } catch (Exception e) {
+            String msg = e.getMessage();
+            throw new ApiError("读取附件失败" + (msg == null || msg.isEmpty() ? "" : "：" + msg));
+        } finally {
+            if (!copied) bin.delete();
+        }
+        if (total <= 0) {
+            bin.delete();
+            throw new ApiError("所选文件为空");
+        }
+        JSONObject meta = new JSONObject();
+        meta.put("staging_id", stagingId);
+        meta.put("name", name);
+        meta.put("mime", mime);
+        meta.put("size", total);
+        meta.put("created_at", nowDB());
+        try {
+            writeTextFile(metaFile, meta.toString());
+        } catch (Exception e) {
+            bin.delete();
+            metaFile.delete();
+            throw new ApiError("保存附件失败");
+        }
+        return meta;
+    }
+
+    private static JSONArray listAttachments(SQLiteDatabase db, long txId) throws Exception {
+        JSONArray arr = new JSONArray();
+        try (Cursor c = db.rawQuery(
+                "SELECT id, transaction_id, file_name, stored_name, mime_type, COALESCE(size, 0), COALESCE(created_at, '') " +
+                        "FROM transaction_attachments WHERE transaction_id = ? ORDER BY id ASC",
+                new String[]{String.valueOf(txId)})) {
+            while (c.moveToNext()) {
+                JSONObject o = new JSONObject();
+                o.put("id", c.getLong(0));
+                o.put("transaction_id", c.getLong(1));
+                o.put("file_name", c.getString(2));
+                o.put("stored_name", c.getString(3));
+                o.put("mime_type", c.getString(4));
+                o.put("size", c.getLong(5));
+                o.put("created_at", c.getString(6));
+                arr.put(o);
+            }
+        }
+        return arr;
+    }
+
+    private static JSONObject fillAttachments(SQLiteDatabase db, JSONObject tx) throws Exception {
+        tx.put("attachments", listAttachments(db, tx.getLong("id")));
+        return tx;
+    }
+
+    private static JSONArray listTransactionAttachments(SQLiteDatabase db, long txId) throws Exception {
+        try (Cursor c = db.rawQuery("SELECT 1 FROM transactions WHERE id = ?", new String[]{String.valueOf(txId)})) {
+            if (!c.moveToFirst()) throw new ApiError("记录不存在");
+        }
+        return listAttachments(db, txId);
+    }
+
+    private static JSONObject attachmentPayload(String attachmentUuid, String txUuid, String fileName, String mime, long size, String createdAt) throws Exception {
+        JSONObject p = new JSONObject();
+        p.put("attachment_uuid", attachmentUuid);
+        p.put("transaction_uuid", txUuid);
+        p.put("file_name", fileName == null || fileName.isEmpty() ? "附件" : fileName);
+        p.put("mime_type", mime == null ? "" : mime);
+        p.put("size", size);
+        p.put("created_at", createdAt == null ? "" : createdAt);
+        return p;
+    }
+
+    private static String transactionSyncUuid(SQLiteDatabase db, long txId) {
+        String uuid = "";
+        try (Cursor c = db.rawQuery("SELECT COALESCE(sync_uuid, '') FROM transactions WHERE id = ?", new String[]{String.valueOf(txId)})) {
+            if (c.moveToFirst()) uuid = c.getString(0);
+        } catch (Exception ignored) {
+        }
+        if (uuid == null || uuid.isEmpty()) {
+            uuid = UUID.randomUUID().toString();
+            ContentValues v = new ContentValues();
+            v.put("sync_uuid", uuid);
+            db.update("transactions", v, "id = ?", new String[]{String.valueOf(txId)});
+        }
+        return uuid;
+    }
+
+    // 根据明细同步标识读取本机最新明细内容，用于附件上传前在 PC 端确保关联明细存在。
+    static JSONObject transactionPayloadBySyncUuid(Context ctx, String syncUuid) {
+        if (syncUuid == null || syncUuid.isEmpty()) return null;
+        try (SQLiteDatabase db = open(ctx);
+             Cursor c = db.rawQuery(
+                     "SELECT kind, category, channel, amount, COALESCE(note, ''), date, COALESCE(time, '') FROM transactions WHERE sync_uuid = ? LIMIT 1",
+                     new String[]{syncUuid})) {
+            if (!c.moveToFirst()) return null;
+            return txPayload(c.getString(0), c.getString(1), c.getString(2), c.getDouble(3), c.getString(4), c.getString(5), c.getString(6));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static String attachmentFilePath(Context ctx, String syncUuid) {
+        if (syncUuid == null || syncUuid.isEmpty()) return null;
+        try (SQLiteDatabase db = open(ctx);
+             Cursor c = db.rawQuery("SELECT stored_name FROM transaction_attachments WHERE sync_uuid = ? LIMIT 1", new String[]{syncUuid})) {
+            if (!c.moveToFirst()) return null;
+            String stored = c.getString(0);
+            if (stored == null || stored.isEmpty()) return null;
+            File file = new File(attachmentsDir(ctx), new File(stored).getName());
+            return file.isFile() ? file.getAbsolutePath() : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static boolean hasLocalAttachmentFile(Context ctx, String syncUuid) {
+        return attachmentFilePath(ctx, syncUuid) != null;
+    }
+
+    // PC 端附件下载到本地时使用确定性文件名，保证 applySnapshot 写入的 stored_name 与实际文件一致。
+    static String attachmentSyncStoredName(String syncUuid, String fileName) {
+        String safe = syncUuid == null ? "" : syncUuid.replaceAll("[^A-Za-z0-9_-]", "");
+        if (safe.isEmpty()) safe = UUID.randomUUID().toString().replace("-", "");
+        return "sync_" + safe + attachmentExt(sanitizeAttachmentName(fileName));
+    }
+
+    static File attachmentSyncTargetFile(Context ctx, String syncUuid, String fileName) {
+        return new File(attachmentsDir(ctx), attachmentSyncStoredName(syncUuid, fileName));
+    }
+
+    private static JSONArray attachStagedFiles(Context ctx, SQLiteDatabase db, long txId, JSONObject in) throws Exception {
+        JSONArray ids = in.optJSONArray("staging_ids");
+        if (ids == null || ids.length() == 0) throw new ApiError("请选择要上传的附件");
+        List<String> stageIds = new ArrayList<>();
+        for (int i = 0; i < ids.length(); i++) {
+            String sid = trim(ids.optString(i));
+            if (!sid.isEmpty() && !stageIds.contains(sid)) stageIds.add(sid);
+        }
+        if (stageIds.isEmpty()) throw new ApiError("请选择要上传的附件");
+        try (Cursor c = db.rawQuery("SELECT 1 FROM transactions WHERE id = ?", new String[]{String.valueOf(txId)})) {
+            if (!c.moveToFirst()) throw new ApiError("记录不存在");
+        }
+        int existing = 0;
+        try (Cursor c = db.rawQuery("SELECT COUNT(1) FROM transaction_attachments WHERE transaction_id = ?", new String[]{String.valueOf(txId)})) {
+            if (c.moveToFirst()) existing = c.getInt(0);
+        }
+        if (existing + stageIds.size() > MAX_ATTACHMENTS_PER_TX) {
+            throw new ApiError("每笔记录最多上传 " + MAX_ATTACHMENTS_PER_TX + " 个附件");
+        }
+        File attachDir = attachmentsDir(ctx);
+        File stageDir = stagingDir(ctx);
+        List<File> movedFiles = new ArrayList<>();
+        List<File> stagedToDelete = new ArrayList<>();
+        db.beginTransaction();
+        try {
+            String txSyncUuid = transactionSyncUuid(db, txId);
+            for (String sid : stageIds) {
+                if (!validStagingId(sid)) throw new ApiError("附件已失效，请重新选择");
+                File bin = new File(stageDir, sid + ".bin");
+                File metaFile = new File(stageDir, sid + ".json");
+                if (!bin.isFile() || !metaFile.isFile()) throw new ApiError("附件已失效，请重新选择");
+                JSONObject meta = new JSONObject(readTextFile(metaFile));
+                String name = sanitizeAttachmentName(meta.optString("name", ""));
+                if (name.isEmpty()) name = "附件";
+                String mime = meta.optString("mime", "");
+                if (mime == null || mime.trim().isEmpty()) mime = mimeForName(name);
+                long size = bin.length();
+                if (size <= 0) throw new ApiError("附件为空，无法上传");
+                if (size > MAX_ATTACHMENT_BYTES) throw new ApiError("单个附件不能超过 20MB");
+                String stored = UUID.randomUUID().toString().replace("-", "") + attachmentExt(name);
+                File target = new File(attachDir, stored);
+                movedFiles.add(target);
+                copyFile(bin, target);
+                String attachmentUuid = UUID.randomUUID().toString();
+                String createdAt = nowDB();
+                ContentValues v = new ContentValues();
+                v.put("transaction_id", txId);
+                v.put("file_name", name);
+                v.put("stored_name", stored);
+                v.put("mime_type", mime);
+                v.put("size", size);
+                v.put("created_at", createdAt);
+                v.put("sync_uuid", attachmentUuid);
+                db.insertOrThrow("transaction_attachments", null, v);
+                stagedToDelete.add(bin);
+                stagedToDelete.add(metaFile);
+            }
+            if (txSyncUuid != null && !txSyncUuid.isEmpty()) {
+                upsertLocalTransactionRecord(db, txSyncUuid, "upsert");
+            }
+            for (File f : stagedToDelete) {
+                if (f.exists()) f.delete();
+            }
+            db.setTransactionSuccessful();
+        } catch (Exception e) {
+            for (File f : movedFiles) {
+                if (f.exists()) f.delete();
+            }
+            throw e;
+        } finally {
+            db.endTransaction();
+        }
+        return listAttachments(db, txId);
+    }
+
+    private static JSONObject deleteAttachment(Context ctx, SQLiteDatabase db, long id) throws Exception {
+        String storedName = null;
+        String syncUuid = "";
+        String txSyncUuid = "";
+        try (Cursor c = db.rawQuery("SELECT a.stored_name, COALESCE(a.sync_uuid, ''), COALESCE(t.sync_uuid, '') FROM transaction_attachments a JOIN transactions t ON t.id = a.transaction_id WHERE a.id = ?", new String[]{String.valueOf(id)})) {
+            if (!c.moveToFirst()) throw new ApiError("附件不存在");
+            storedName = c.getString(0);
+            syncUuid = c.getString(1);
+            txSyncUuid = c.getString(2);
+        }
+        db.beginTransaction();
+        try {
+            db.delete("transaction_attachments", "id = ?", new String[]{String.valueOf(id)});
+            if (!txSyncUuid.isEmpty()) upsertLocalTransactionRecord(db, txSyncUuid, "upsert");
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        if (storedName != null && !storedName.isEmpty()) {
+            File file = new File(attachmentsDir(ctx), new File(storedName).getName());
+            if (file.exists()) file.delete();
+        }
+        JSONObject o = new JSONObject();
+        o.put("ok", true);
+        return o;
+    }
+
+    private static JSONObject discardStagedAttachments(Context ctx, JSONObject in) throws Exception {
+        JSONArray ids = in.optJSONArray("staging_ids");
+        if (ids != null) {
+            File dir = stagingDir(ctx);
+            for (int i = 0; i < ids.length(); i++) {
+                String sid = trim(ids.optString(i));
+                if (!validStagingId(sid)) continue;
+                new File(dir, sid + ".bin").delete();
+                new File(dir, sid + ".json").delete();
+            }
+        }
+        JSONObject o = new JSONObject();
+        o.put("ok", true);
+        return o;
+    }
+
+    private static List<String> storedNamesForTx(SQLiteDatabase db, long txId) {
+        List<String> names = new ArrayList<>();
+        try (Cursor c = db.rawQuery("SELECT stored_name FROM transaction_attachments WHERE transaction_id = ?", new String[]{String.valueOf(txId)})) {
+            while (c.moveToNext()) {
+                String n = c.getString(0);
+                if (n != null && !n.isEmpty()) names.add(n);
+            }
+        } catch (Exception ignored) {
+        }
+        return names;
+    }
+
+    private static List<String> allStoredAttachmentNames(SQLiteDatabase db) {
+        List<String> names = new ArrayList<>();
+        try (Cursor c = db.rawQuery("SELECT stored_name FROM transaction_attachments", null)) {
+            while (c.moveToNext()) {
+                String n = c.getString(0);
+                if (n != null && !n.isEmpty()) names.add(n);
+            }
+        } catch (Exception ignored) {
+        }
+        return names;
+    }
+
+    private static void cleanupStoredFiles(Context ctx, List<String> storedNames) {
+        if (storedNames == null || storedNames.isEmpty()) return;
+        File dir = attachmentsDir(ctx);
+        for (String name : storedNames) {
+            if (name == null || name.isEmpty()) continue;
+            File file = new File(dir, new File(name).getName());
+            if (file.exists()) file.delete();
         }
     }
 

@@ -12,6 +12,7 @@ type Transaction struct {
 	Amount    float64
 	Note      string
 	Date      string
+	Time      string
 	CreatedAt string
 	SyncUUID  string
 }
@@ -23,17 +24,47 @@ type TransactionIn struct {
 	Amount   float64 `json:"amount"`
 	Note     string  `json:"note"`
 	Date     string  `json:"date"`
+	Time     string  `json:"time"`
 }
 
 type TransactionOut struct {
-	Kind      string  `json:"kind"`
-	Category  string  `json:"category"`
-	Channel   string  `json:"channel"`
-	Amount    float64 `json:"amount"`
-	Note      string  `json:"note"`
-	Date      string  `json:"date"`
-	ID        int64   `json:"id"`
-	CreatedAt string  `json:"created_at"`
+	Kind        string          `json:"kind"`
+	Category    string          `json:"category"`
+	Channel     string          `json:"channel"`
+	Amount      float64         `json:"amount"`
+	Note        string          `json:"note"`
+	Date        string          `json:"date"`
+	Time        string          `json:"time"`
+	ID          int64           `json:"id"`
+	CreatedAt   string          `json:"created_at"`
+	Attachments []AttachmentOut `json:"attachments"`
+}
+
+// AttachmentOut 是明细账本的单条附件元数据（文件本身保存在 data/attachments 目录）。
+type AttachmentOut struct {
+	ID            int64  `json:"id"`
+	TransactionID int64  `json:"transaction_id"`
+	FileName      string `json:"file_name"`
+	StoredName    string `json:"stored_name"`
+	MimeType      string `json:"mime_type"`
+	Size          int64  `json:"size"`
+	CreatedAt     string `json:"created_at"`
+}
+
+// AttachmentIn 用于 HTTP 接口按本地文件路径上传附件（PC 端）。
+type AttachmentIn struct {
+	Paths      []string `json:"paths"`
+	StagingIDs []string `json:"staging_ids"`
+}
+
+// SyncSnapshotAttachment 描述同步到 PC 的附件元数据（Android 快照中使用）。
+type SyncSnapshotAttachment struct {
+	AttachmentUUID      string `json:"attachment_uuid"`
+	TransactionSyncUUID string `json:"transaction_sync_uuid"`
+	FileName            string `json:"file_name"`
+	MimeType            string `json:"mime_type"`
+	Size                int64  `json:"size"`
+	CreatedAt           string `json:"created_at"`
 }
 
 // ---------- 资产账户 ----------
@@ -78,16 +109,16 @@ type AssetLedger struct {
 }
 
 type AssetLedgerOut struct {
-	ID            int64  `json:"id"`
-	AssetID       int64  `json:"asset_id"`
-	AssetName     string `json:"asset_name"`
+	ID            int64   `json:"id"`
+	AssetID       int64   `json:"asset_id"`
+	AssetName     string  `json:"asset_name"`
 	ChangeAmount  float64 `json:"change_amount"`
 	BalanceBefore float64 `json:"balance_before"`
 	BalanceAfter  float64 `json:"balance_after"`
-	Reason        string `json:"reason"`
-	RefType       string `json:"ref_type"`
-	RefID         *int64 `json:"ref_id"`
-	CreatedAt     string `json:"created_at"`
+	Reason        string  `json:"reason"`
+	RefType       string  `json:"ref_type"`
+	RefID         *int64  `json:"ref_id"`
+	CreatedAt     string  `json:"created_at"`
 }
 
 // ---------- 平台账户备忘 ----------
@@ -300,13 +331,13 @@ type SyncDeviceOut struct {
 }
 
 type SyncStateOut struct {
-	Enabled            bool            `json:"enabled"`
-	Port               int             `json:"port"`
-	LANIP              string          `json:"lan_ip"`
-	PairingCode        *string         `json:"pairing_code"`
-	PairingExpiresAt   string          `json:"pairing_expires_at"`
-	DefaultValidityDays int            `json:"default_validity_days"`
-	Devices            []SyncDeviceOut `json:"devices"`
+	Enabled             bool            `json:"enabled"`
+	Port                int             `json:"port"`
+	LANIP               string          `json:"lan_ip"`
+	PairingCode         *string         `json:"pairing_code"`
+	PairingExpiresAt    string          `json:"pairing_expires_at"`
+	DefaultValidityDays int             `json:"default_validity_days"`
+	Devices             []SyncDeviceOut `json:"devices"`
 }
 
 type SyncValidityIn struct {

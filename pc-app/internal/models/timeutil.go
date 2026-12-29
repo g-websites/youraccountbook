@@ -2,6 +2,7 @@ package models
 
 import (
 	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -97,4 +98,46 @@ func NullStr(s sql.NullString) string {
 		return s.String
 	}
 	return ""
+}
+
+// NowTimeDB 返回当前本地时间的时分秒字符串。
+func NowTimeDB() string { return time.Now().Format("15:04:05") }
+
+// NormalizeTimeOfDay 规范化记账时间，支持 HH:mm 与 HH:mm:ss；空串合法并返回空。
+func NormalizeTimeOfDay(v string) (string, bool) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "", true
+	}
+	if len(v) == 5 {
+		v += ":00"
+	}
+	if len(v) != 8 {
+		return "", false
+	}
+	t, err := time.Parse("15:04:05", v)
+	if err != nil {
+		return "", false
+	}
+	return t.Format("15:04:05"), true
+}
+
+// TimePartDB 从数据库时间戳中提取 HH:mm:ss，非法/缺失时回退 00:00:00。
+func TimePartDB(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "T", " "))
+	if len(s) >= 19 {
+		if t, ok := NormalizeTimeOfDay(s[11:19]); ok && t != "" {
+			return t
+		}
+	}
+	return "00:00:00"
+}
+
+// TxOccurredAt 返回一笔明细的记账时间戳：日期 + 明细时间，时间缺失时回退创建时间的时分秒。
+func TxOccurredAt(date, timeStr, createdAt string) string {
+	t, ok := NormalizeTimeOfDay(timeStr)
+	if !ok || t == "" {
+		t = TimePartDB(createdAt)
+	}
+	return strings.TrimSpace(date) + " " + t
 }

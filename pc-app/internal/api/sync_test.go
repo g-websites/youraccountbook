@@ -1,4 +1,4 @@
-package api
+﻿package api
 
 import (
 	"bytes"
@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -103,6 +105,165 @@ func (e *env) push(port int, token string, events any, deviceID string) []any {
 
 func syncEvent(uuid, typ, occurred string, payload map[string]any) map[string]any {
 	return map[string]any{"uuid": uuid, "type": typ, "occurred_at": occurred, "payload": payload}
+}
+
+func lanUploadAttachment(port int, token, attachmentUUID, transactionUUID, fileName, mimeType, createdAt string, data []byte) (int, []byte) {
+	req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/sync/attachments/upload", port), bytes.NewReader(data))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	req.Header.Set("X-Attachment-UUID", attachmentUUID)
+	req.Header.Set("X-Transaction-UUID", transactionUUID)
+	req.Header.Set("X-Attachment-Name", url.QueryEscape(fileName))
+	req.Header.Set("X-Attachment-Mime", url.QueryEscape(mimeType))
+	if createdAt != "" {
+		req.Header.Set("X-Attachment-Created-At", createdAt)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, []byte(err.Error())
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, out
+}
+
+func TestSyncAttachmentUploadAndDelete(t *testing.T) {
+	e, port := newSyncEnv(t)
+	state := e.enableSync(port)
+	token := e.pair(port, state, "att-device")
+
+	results := e.push(port, token, []any{
+		syncEvent("tx-att-1", "transaction.create", "2026-12-28T10:00:00", map[string]any{
+			"kind": "expense", "category": "餐饮", "channel": "微信", "amount": 12.5, "note": "带附件的支出", "date": "2026-12-28",
+		}),
+	}, "att-device")
+	if results[0].(map[string]any)["result"] != "accepted" {
+		t.Fatalf("transaction.create should be accepted: %v", results)
+	}
+
+	payload := []byte("%PDF-1.4 fake receipt\n")
+	if code, _ := lanUploadAttachment(port, "", "att-1", "tx-att-1", "发票.pdf", "application/pdf", "", payload); code != 401 {
+		t.Fatalf("upload without token => %d, want 401", code)
+	}
+	code, out := lanUploadAttachment(port, token, "att-1", "tx-att-1", "发票 收据.pdf", "application/pdf", "2026-12-28 10:01:00", payload)
+	if code != 200 {
+		t.Fatalf("upload attachment => %d: %s", code, out)
+	}
+	if m := decodeMap(t, out); m["duplicate"] != false || m["ok"] != true {
+		t.Fatalf("unexpected upload result: %v", m)
+	}
+	// 重复上传应幂等返回 duplicate，不重复插入记录。
+	code, out = lanUploadAttachment(port, token, "att-1", "tx-att-1", "发票 收据.pdf", "application/pdf", "", payload)
+	if code != 200 || decodeMap(t, out)["duplicate"] != true {
+		t.Fatalf("duplicate upload => %d: %s", code, out)
+	}
+	// 大文件重复上传时，服务端必须先排空请求体再响应，避免 Android 固定长度流写入报 Broken pipe。
+	largePayload := bytes.Repeat([]byte("a"), 4<<20)
+	code, out = lanUploadAttachment(port, token, "att-1", "tx-att-1", "发票 收据.pdf", "application/pdf", "", largePayload)
+	if code != 200 || decodeMap(t, out)["duplicate"] != true {
+		t.Fatalf("large duplicate upload => %d: %s", code, out)
+	}
+	// 关联明细不存在时同样排空请求体，让客户端能拿到明确的 409，而不是连接被重置。
+	code, out = lanUploadAttachment(port, token, "att-missing", "tx-missing", "无主.pdf", "application/pdf", "", largePayload)
+	if code != 409 {
+		t.Fatalf("upload for missing transaction => %d: %s", code, out)
+	}
+
+	txs := decodeList(t, e.ok(http.MethodGet, "/api/transactions", ""))
+	if len(txs) != 1 {
+		t.Fatalf("want 1 transaction, got %d", len(txs))
+	}
+	tx := txs[0].(map[string]any)
+	txID := int64(tx["id"].(float64))
+	atts := decodeList(t, e.ok(http.MethodGet, fmt.Sprintf("/api/transactions/%d/attachments", txID), ""))
+	if len(atts) != 1 {
+		t.Fatalf("want 1 attachment, got %d: %v", len(atts), atts)
+	}
+	att := atts[0].(map[string]any)
+	if att["file_name"] != "发票 收据.pdf" || att["mime_type"] != "application/pdf" || int64(att["size"].(float64)) != int64(len(payload)) {
+		t.Fatalf("unexpected attachment: %v", att)
+	}
+	attachmentsDir := e.srv.Svc.Paths.AttachmentsDir()
+	if _, err := readFileBytes(filepath.Join(attachmentsDir, att["stored_name"].(string))); err != nil {
+		t.Fatalf("attachment file should exist on disk: %v", err)
+	}
+	// PC 快照需返回附件元数据，供 Android 连接时比对差异、避免重复上传已存在附件。
+	code, out = lanCall(port, http.MethodGet, "/sync/snapshot", nil, token)
+	if code != 200 {
+		t.Fatalf("snapshot => %d: %s", code, out)
+	}
+	snapAtts, ok := decodeMap(t, out)["attachments"].([]any)
+	if !ok || len(snapAtts) != 1 {
+		t.Fatalf("snapshot attachments => %v", decodeMap(t, out)["attachments"])
+	}
+	if got := snapAtts[0].(map[string]any)["attachment_uuid"]; got != "att-1" {
+		t.Fatalf("snapshot attachment uuid = %v, want att-1", got)
+	}
+	// 全量同步时 Android 端通过下载接口回拉 PC 附件二进制。
+	if code, _ := lanCall(port, http.MethodGet, "/sync/attachments/download?uuid=att-1", nil, ""); code != 401 {
+		t.Fatalf("download without token => %d, want 401", code)
+	}
+	code, out = lanCall(port, http.MethodGet, "/sync/attachments/download?uuid=att-1", nil, token)
+	if code != 200 || !bytes.Equal(out, payload) {
+		t.Fatalf("download attachment => %d: %q", code, out)
+	}
+
+	results = e.push(port, token, []any{
+		syncEvent("att-del-1", "attachment.delete", "2026-12-28T10:02:00", map[string]any{"attachment_uuid": "att-1"}),
+	}, "att-device")
+	if results[0].(map[string]any)["result"] != "accepted" {
+		t.Fatalf("attachment.delete should be accepted: %v", results)
+	}
+	atts = decodeList(t, e.ok(http.MethodGet, fmt.Sprintf("/api/transactions/%d/attachments", txID), ""))
+	if len(atts) != 0 {
+		t.Fatalf("attachment should be deleted, got %v", atts)
+	}
+	if _, err := readFileBytes(filepath.Join(attachmentsDir, att["stored_name"].(string))); err == nil {
+		t.Fatalf("attachment file should be removed from disk")
+	}
+}
+
+func TestBidirectionalRevisionTracksPcLocalChanges(t *testing.T) {
+	e, port := newSyncEnv(t)
+	state := e.enableSync(port)
+	token := e.pair(port, state, "android-rev")
+	readRev := func() int64 {
+		code, out := lanCall(port, http.MethodGet, "/sync/snapshot", nil, token)
+		if code != 200 {
+			t.Fatalf("snapshot => %d: %s", code, out)
+		}
+		return int64(decodeMap(t, out)["revision"].(float64))
+	}
+	r1 := readRev()
+	// PC 本机登记资产应触发数据版本递增，Android 心跳据此回拉最新快照。
+	e.ok(http.MethodPost, "/api/assets", `{"name":"现金","kind":"现金","balance":100,"note":""}`)
+	r2 := readRev()
+	if r2 <= r1 {
+		t.Fatalf("asset create should bump revision: %d -> %d", r1, r2)
+	}
+	e.ok(http.MethodPost, "/api/transactions",
+		`{"kind":"expense","category":"餐饮","channel":"现金","amount":10,"note":"PC本机记账","date":"2026-12-28"}`)
+	r3 := readRev()
+	if r3 <= r2 {
+		t.Fatalf("transaction create should bump revision: %d -> %d", r2, r3)
+	}
+	// PC 本机新建明细必须写入 sync_uuid，Android 全量同步后可据此稳定定位并回传修改。
+	code, out := lanCall(port, http.MethodGet, "/sync/snapshot", nil, token)
+	if code != 200 {
+		t.Fatalf("snapshot => %d: %s", code, out)
+	}
+	txs := decodeMap(t, out)["transactions"].([]any)
+	if len(txs) != 1 {
+		t.Fatalf("want 1 transaction in snapshot, got %v", txs)
+	}
+	if su, _ := txs[0].(map[string]any)["sync_uuid"].(string); su == "" {
+		t.Fatalf("PC local transaction should have sync_uuid: %v", txs[0])
+	}
+	if txs[0].(map[string]any)["note"] != "PC本机记账" {
+		t.Fatalf("unexpected snapshot tx: %v", txs[0])
+	}
 }
 
 func TestSyncToggleExposesPairingCode(t *testing.T) {
@@ -636,6 +797,9 @@ func TestSyncInitFromAndroidReplacesPcData(t *testing.T) {
 		},
 		"expense_categories": []string{"手机餐饮", "手机交通"},
 		"income_categories":  []string{"手机工资"},
+		"attachments": []any{
+			map[string]any{"attachment_uuid": "snap-att-1", "transaction_sync_uuid": "a-txn-1", "file_name": "手机收据.jpg", "mime_type": "image/jpeg", "size": 4},
+		},
 	}
 	body, _ := json.Marshal(snap)
 	code, out := lanCall(port, http.MethodPost, "/sync/upload-snapshot", body, token)
@@ -681,5 +845,240 @@ func TestSyncInitFromAndroidReplacesPcData(t *testing.T) {
 	}
 	if _, has := decodeMap(t, out)["command"]; has {
 		t.Fatalf("export_snapshot command should be cleared: %s", out)
+	}
+
+	// Android 快照上传后，客户端会按快照中的附件元数据上传附件二进制。
+	code, out = lanUploadAttachment(port, token, "snap-att-1", "a-txn-1", "手机收据.jpg", "image/jpeg", "", []byte("jpeg"))
+	if code != 200 {
+		t.Fatalf("upload snapshot attachment => %d: %s", code, out)
+	}
+	txs = decodeList(t, e.ok(http.MethodGet, "/api/transactions", ""))
+	txAtts := txs[0].(map[string]any)["attachments"].([]any)
+	if len(txAtts) != 1 || txAtts[0].(map[string]any)["file_name"] != "手机收据.jpg" {
+		t.Fatalf("snapshot attachment should be linked to transaction: %v", txAtts)
+	}
+}
+
+func recordsSyncCall(t *testing.T, port int, token string, records []any, resolutions []any) map[string]any {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"device_id": "rec-device", "records": records, "resolutions": resolutions})
+	code, out := lanCall(port, http.MethodPost, "/sync/records", body, token)
+	if code != 200 {
+		t.Fatalf("records sync => %d: %s", code, out)
+	}
+	return decodeMap(t, out)
+}
+
+func toAndroidAsRecords(out map[string]any, pending bool) []any {
+	arr, _ := out["to_android"].([]any)
+	recs := make([]any, 0, len(arr))
+	for _, it := range arr {
+		m := it.(map[string]any)
+		recs = append(recs, map[string]any{
+			"entity_type": m["entity_type"], "entity_uuid": m["entity_uuid"], "action": m["action"],
+			"op_uuid": m["op_uuid"], "payload": m["payload"], "pending": pending,
+		})
+	}
+	return recs
+}
+
+func mergeAndroidRecords(existing []any, updates []any) []any {
+	idx := map[string]int{}
+	for i, it := range existing {
+		m := it.(map[string]any)
+		idx[m["entity_type"].(string)+"\x00"+m["entity_uuid"].(string)] = i
+	}
+	for _, it := range updates {
+		m := it.(map[string]any)
+		k := m["entity_type"].(string) + "\x00" + m["entity_uuid"].(string)
+		if i, ok := idx[k]; ok {
+			existing[i] = m
+		} else {
+			idx[k] = len(existing)
+			existing = append(existing, m)
+		}
+	}
+	return existing
+}
+
+func TestSyncRecordsBidirectionalAndConflict(t *testing.T) {
+	e, port := newSyncEnv(t)
+	state := e.enableSync(port)
+	token := e.pair(port, state, "rec-device")
+
+	asset, err := e.srv.Svc.CreateAsset(models.AssetIn{Name: "微信", Kind: "电子钱包", Balance: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx1, err := e.srv.Svc.CreateTransaction(models.TransactionIn{
+		Kind: "expense", Category: "餐饮", Channel: "微信", Amount: 10, Note: "午饭", Date: "2026-12-28",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var assetUUID, tx1UUID string
+	_ = e.srv.Svc.DB.QueryRow(`SELECT sync_uuid FROM assets WHERE id=?`, asset.ID).Scan(&assetUUID)
+	_ = e.srv.Svc.DB.QueryRow(`SELECT sync_uuid FROM transactions WHERE id=?`, tx1.ID).Scan(&tx1UUID)
+	if assetUUID == "" || tx1UUID == "" {
+		t.Fatalf("local records should have sync_uuid")
+	}
+
+	// 1) 空 Android 首次同步：PC 下发资产与明细；第二轮 Android 回报后 PC 清 pending。
+	out1 := recordsSyncCall(t, port, token, []any{}, nil)
+	if len(out1["to_android"].([]any)) != 2 {
+		t.Fatalf("expected 2 records to Android, got %v", out1["to_android"])
+	}
+	androidRecs := toAndroidAsRecords(out1, false)
+	out2 := recordsSyncCall(t, port, token, androidRecs, nil)
+	if len(out2["to_android"].([]any)) != 0 {
+		t.Fatalf("second sync should not resend PC records: %v", out2["to_android"])
+	}
+	// 2) 两端改不同记录：自动双向合并，无冲突。
+	if _, err := e.srv.Svc.CreateAsset(models.AssetIn{Name: "支付宝", Kind: "电子钱包", Balance: 50}); err != nil {
+		t.Fatal(err)
+	}
+	androidNew := []any{
+		map[string]any{"entity_type": "asset", "entity_uuid": "and-asset-cash", "action": "upsert", "op_uuid": "and-op-cash", "pending": true,
+			"payload": map[string]any{"sync_uuid": "and-asset-cash", "name": "现金", "kind": "现金", "balance": 20, "opening_balance": 20, "manual_delta": 0, "note": "", "created_at": "2026-12-28 10:00:00"}},
+		map[string]any{"entity_type": "transaction", "entity_uuid": "and-tx-1", "action": "upsert", "op_uuid": "and-op-tx1", "pending": true,
+			"payload": map[string]any{"sync_uuid": "and-tx-1", "kind": "income", "category": "工资", "channel": "现金", "amount": 8, "note": "红包", "date": "2026-12-28", "created_at": "2026-12-28 10:01:00", "attachments": []any{}}},
+	}
+	androidRecs = mergeAndroidRecords(androidRecs, androidNew)
+	out3 := recordsSyncCall(t, port, token, androidRecs, nil)
+	if len(out3["conflicts"].([]any)) != 0 {
+		t.Fatalf("non-overlapping changes should not conflict: %v", out3["conflicts"])
+	}
+	if len(out3["to_android"].([]any)) != 1 {
+		t.Fatalf("PC new asset should be sent to Android, got %v", out3["to_android"])
+	}
+	androidRecs = mergeAndroidRecords(androidRecs, toAndroidAsRecords(out3, false))
+	// 模拟 Android 应用 PC 下发的资产记录后清除自己的 pending
+	for _, it := range androidRecs {
+		m := it.(map[string]any)
+		if m["entity_uuid"] == "and-asset-cash" || m["entity_uuid"] == "and-tx-1" {
+			m["pending"] = false
+		}
+	}
+	out4 := recordsSyncCall(t, port, token, androidRecs, nil)
+	if len(out4["to_android"].([]any)) != 0 || len(out4["conflicts"].([]any)) != 0 {
+		t.Fatalf("after merge should converge: to=%v conflicts=%v", out4["to_android"], out4["conflicts"])
+	}
+	var wechat, cash, alipay float64
+	_ = e.srv.Svc.DB.QueryRow(`SELECT balance FROM assets WHERE name='微信'`).Scan(&wechat)
+	_ = e.srv.Svc.DB.QueryRow(`SELECT balance FROM assets WHERE name='现金'`).Scan(&cash)
+	_ = e.srv.Svc.DB.QueryRow(`SELECT balance FROM assets WHERE name='支付宝'`).Scan(&alipay)
+	if wechat != 90 || cash != 28 || alipay != 50 {
+		t.Fatalf("balances after merge should be 90/28/50, got %v/%v/%v", wechat, cash, alipay)
+	}
+	// 3) 同一笔明细两端同时修改 -> 冲突挂起，不自动覆盖。
+	pcTx, err := e.srv.Svc.CreateTransaction(models.TransactionIn{
+		Kind: "expense", Category: "交通", Channel: "支付宝", Amount: 20, Note: "地铁", Date: "2026-12-28",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 先同步基线给 Android
+	var pcTxUUID string
+	_ = e.srv.Svc.DB.QueryRow(`SELECT sync_uuid FROM transactions WHERE id=?`, pcTx.ID).Scan(&pcTxUUID)
+	outBase := recordsSyncCall(t, port, token, androidRecs, nil)
+	androidRecs = mergeAndroidRecords(androidRecs, toAndroidAsRecords(outBase, false))
+	recordsSyncCall(t, port, token, androidRecs, nil)
+	// PC 改金额
+	if _, err := e.srv.Svc.UpdateTransaction(pcTx.ID, models.TransactionIn{
+		Kind: "expense", Category: "交通", Channel: "支付宝", Amount: 25, Note: "地铁涨价", Date: "2026-12-28",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Android 同时改同一笔
+	androidRecs = mergeAndroidRecords(androidRecs, []any{
+		map[string]any{"entity_type": "transaction", "entity_uuid": pcTxUUID, "action": "upsert", "op_uuid": "android-conflict-op", "pending": true,
+			"payload": map[string]any{"sync_uuid": pcTxUUID, "kind": "expense", "category": "交通", "channel": "支付宝", "amount": 30.0, "note": "安卓改", "date": "2026-12-28", "created_at": pcTx.CreatedAt, "attachments": []any{}}},
+	})
+	outC := recordsSyncCall(t, port, token, androidRecs, nil)
+	conflicts := outC["conflicts"].([]any)
+	if len(conflicts) != 1 {
+		t.Fatalf("expected 1 conflict, got %v", conflicts)
+	}
+	var pcAmount float64
+	_ = e.srv.Svc.DB.QueryRow(`SELECT amount FROM transactions WHERE sync_uuid=?`, pcTxUUID).Scan(&pcAmount)
+	if pcAmount != 25 {
+		t.Fatalf("conflict should not auto-overwrite PC, got %v", pcAmount)
+	}
+	// PC 选择 Android 覆盖 PC
+	cs, err := e.srv.Svc.ResolveSyncConflict("transaction", pcTxUUID, "android")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cs) != 0 {
+		t.Fatalf("conflict should be resolved, got %v", cs)
+	}
+	_ = e.srv.Svc.DB.QueryRow(`SELECT amount FROM transactions WHERE sync_uuid=?`, pcTxUUID).Scan(&pcAmount)
+	if pcAmount != 30 {
+		t.Fatalf("after Android wins, PC amount should be 30, got %v", pcAmount)
+	}
+	var pcBal float64
+	_ = e.srv.Svc.DB.QueryRow(`SELECT balance FROM assets WHERE name='支付宝'`).Scan(&pcBal)
+	if pcBal != 20 { // 50 - 30
+		t.Fatalf("after Android wins, alipay balance should be 20, got %v", pcBal)
+	}
+}
+
+
+func TestSyncRecordsAttachmentFlow(t *testing.T) {
+	e, port := newSyncEnv(t)
+	state := e.enableSync(port)
+	token := e.pair(port, state, "att-rec-device")
+	if _, err := e.srv.Svc.CreateAsset(models.AssetIn{Name: "微信", Kind: "电子钱包", Balance: 100}); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := e.srv.Svc.CreateTransaction(models.TransactionIn{Kind: "expense", Category: "餐饮", Channel: "微信", Amount: 10, Note: "带票", Date: "2026-12-28"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := filepath.Join(t.TempDir(), "receipt.jpg")
+	if err := os.WriteFile(tmp, []byte("jpeg-bytes"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.srv.Svc.AddTransactionAttachmentsFromFiles(tx.ID, []string{tmp}); err != nil {
+		t.Fatal(err)
+	}
+	out := recordsSyncCall(t, port, token, []any{}, nil)
+	foundAtt := false
+	for _, it := range out["to_android"].([]any) {
+		m := it.(map[string]any)
+		if m["entity_type"] == "transaction" {
+			p := m["payload"].(map[string]any)
+			atts := p["attachments"].([]any)
+			if len(atts) == 1 {
+				foundAtt = true
+			}
+		}
+	}
+	if !foundAtt {
+		t.Fatalf("PC transaction record payload should include attachment metadata: %v", out["to_android"])
+	}
+	if len(out["attachments"].([]any)) != 1 {
+		t.Fatalf("PC response should include all attachments meta: %v", out["attachments"])
+	}
+	// Android 新增一笔带附件的明细：PC 先应用元数据并返回 upload_attachments 清单。
+	rec := map[string]any{"entity_type": "transaction", "entity_uuid": "and-tx-att", "action": "upsert", "op_uuid": "and-att-op", "pending": true,
+		"payload": map[string]any{"sync_uuid": "and-tx-att", "kind": "expense", "category": "交通", "channel": "微信", "amount": 5, "note": "打车", "date": "2026-12-28", "created_at": "2026-12-28 12:00:00",
+			"attachments": []any{map[string]any{"attachment_uuid": "and-att-1", "file_name": "发票.pdf", "mime_type": "application/pdf", "size": 4, "created_at": "2026-12-28 12:00:01"}}}}
+	out2 := recordsSyncCall(t, port, token, []any{rec}, nil)
+	ups := out2["upload_attachments"].([]any)
+	if len(ups) != 1 || ups[0].(map[string]any)["attachment_uuid"] != "and-att-1" {
+		t.Fatalf("expected upload list with Android attachment, got %v", ups)
+	}
+	code, body := lanUploadAttachment(port, token, "and-att-1", "and-tx-att", "发票.pdf", "application/pdf", "2026-12-28 12:00:01", []byte("pdf!"))
+	if code != 200 {
+		t.Fatalf("upload new sync attachment => %d: %s", code, body)
+	}
+	out3 := recordsSyncCall(t, port, token, []any{rec}, nil)
+	if len(out3["upload_attachments"].([]any)) != 0 {
+		t.Fatalf("after upload no pending upload expected: %v", out3["upload_attachments"])
+	}
+	var stored string
+	if err := e.srv.Svc.DB.QueryRow(`SELECT stored_name FROM transaction_attachments WHERE sync_uuid='and-att-1'`).Scan(&stored); err != nil || stored == "" || stored[:7] == "pending" {
+		t.Fatalf("attachment should be stored: %q err=%v", stored, err)
 	}
 }

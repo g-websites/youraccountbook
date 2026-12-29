@@ -21,7 +21,7 @@
 ```
 pc-app/
 ├── main.go                # Wails 启动、窗口尺寸 / 最大化、资源嵌入
-├── app.go                 # Wails 绑定：Api / ExportLedger / PickDBFile / RestoreDB / QuitApp；窗口状态持久化
+├── app.go                 # Wails 绑定：Api / ExportLedger / PickDBFile / RestoreDB / QuitApp / 附件选择与打开；窗口状态持久化
 ├── winutil_windows.go     # 屏幕尺寸、消息框等 Win32 辅助
 ├── wails.json             # Wails 配置与版本号唯一来源（info.productVersion）
 ├── build.ps1              # 打包脚本（debug / release 通道与版本号管理）
@@ -49,6 +49,7 @@ pc-app/
 ├── logs/app.log               # 运行日志
 └── data/
     ├── account.db             # SQLite 主库（兼容 1.0 库文件）
+    ├── attachments/           # 明细账本附件文件（随机文件名落盘）
     └── account.db.bak.YYYYmmdd_HHMMSS   # 恢复旧库前的自动备份
 ```
 
@@ -64,6 +65,7 @@ pc-app/
 - 概览与统计报表均包含「收支渠道统计 / 收支分类统计」两个 Tab，`/api/stats` 返回 `categories`、`income_categories`、`channels`、`expense_channels`、`income_channels`。
 - 前端已移除 AI 记账入口按钮与计划管理 / 业务配置 / AI 助手页面入口；对应后端路由与数据表保留。
 - 统计口径与业务规则：银行家舍入 `round2`；转账 / 还款本金不进明细，手续费记支出；余额调整与流水撤销前缀；统计空月份补零；导出工作簿六个 sheet；恢复旧库时保留当前库新结构。
+- **明细附件**：记一笔 / 修改记录的弹窗支持一次选择多个图片、PDF 等文件作为附件（点击已上传附件可用系统默认程序打开，可移除）；单个文件上限 20MB，每笔最多 20 个附件，转账不挂附件。附件元数据存于 `transaction_attachments` 表（含 `sync_uuid` 同步标识），文件存于 `data/attachments/`；删除单条附件或删除明细时同步清理磁盘文件；删除明细、从移动端初始化快照也会清理对应附件。相关接口：`GET /api/transactions/{id}/attachments`、`POST /api/transactions/{id}/attachments`（`{"paths":[...]}`）、`DELETE /api/attachments/{id}`；Wails 绑定：`PickAttachmentFiles`、`AddTransactionAttachments`、`OpenAttachment`。附件元数据随所属明细的同步记录一起同步，二进制通过 `POST /sync/attachments/upload` 与 `GET /sync/attachments/download?uuid=...` 传输。
 
 ## 4. 离线软件授权
 
@@ -108,7 +110,7 @@ wails build             # 生成绑定、嵌入前端并打包（产物 build\bi
 
 版本号唯一来源为 `wails.json` 的 `info.productVersion`，`-Bump` 时脚本会同步更新 `frontend/index.html` 的版本标签和 `app.js?v=` 缓存参数；当前版本为 **2.1.2**，本地发行产物为 `build\bin\只为你记账-release-2.1.2.exe`，GitHub Release 上传时重命名为 `youraccountbook-release-2.1.2.exe`。
 
-测试覆盖（`internal/api/*_test.go`、`internal/service/*_test.go`、`internal/licensing/core_test.go`）：交易 / 资产 / 配置 / 统计 / 恢复 / 账户 / 计划 / 转账、导出工作簿结构、同步联调与鉴权、AI 记账与助手 mock 全链路、旧 `sync_log` 迁移、授权码与机器码校验等；测试均使用临时目录隔离，不会触碰真实 `account.db`。
+测试覆盖（`internal/api/*_test.go`、`internal/service/*_test.go`、`internal/licensing/core_test.go`）：交易 / 资产 / 配置 / 统计 / 恢复 / 账户 / 计划 / 转账、明细附件上传与清理、导出工作簿结构、同步联调与鉴权、AI 记账与助手 mock 全链路、旧 `sync_log` 迁移、授权码与机器码校验等；测试均使用临时目录隔离，不会触碰真实 `account.db`。
 
 ### 冒烟验证提示
 
@@ -124,7 +126,11 @@ $env:ACCOUNTBOOK_DATA_DIR = "$env:TEMP\zwnjz-smoke"
 - 配对码为 6 位数字，**默认隐藏中间 4 位**（如 `7****9`），点击旁边的「👁 / 🙈」切换显示；配对码 **每 5 分钟自动刷新**（页面显示倒计时），不提供手动刷新按钮；有新设备配对成功或断开连接后会立即刷新并重新隐藏。
 - 配对成功后 PC 自动识别并展示已配对设备，可查看「最近同步 · 有效期至 …（剩余 N 天 / 已过期）」；支持**新设备默认有效期**（1/3/7/15/30 天，默认 7 天）、**单设备调整有效期**（1~3650 天）与**断开连接**（吊销令牌，需重新配对）。
 - 设备连接过期或被断开后，同步接口返回 `401`，移动端提示重新配对。
-- 管理接口：`GET /api/sync/state`、`POST /api/sync/toggle`、`PUT /api/sync/default-validity`、`PUT /api/sync/devices/{id}/validity`、`POST /api/sync/devices/{id}/init-from-android`、`DELETE /api/sync/devices/{id}`；移动端协议：`POST /sync/handshake`、`POST /sync/push`、`GET /sync/status`、`GET /sync/snapshot`、`POST /sync/upload-snapshot`。
+- 管理接口：`GET /api/sync/state`、`POST /api/sync/toggle`、`PUT /api/sync/default-validity`、`PUT /api/sync/devices/{id}/validity`、`POST /api/sync/devices/{id}/init-from-android`、`DELETE /api/sync/devices/{id}`；移动端协议：`POST /sync/handshake`、`POST /sync/push`、`GET /sync/status`、`GET /sync/snapshot`、`POST /sync/upload-snapshot`、`POST /sync/records`（双端同步记录表比对与合并）、`POST /sync/conflicts/resolve`、`POST /sync/attachments/upload`（原始二进制附件上传，按 `X-Attachment-UUID` 幂等）、`GET /sync/attachments/download?uuid=...`（下载附件二进制）；旧 `POST /sync/push`、`GET /sync/snapshot`、`POST /sync/upload-snapshot` 保留兼容。
+- 双端同步记录表架构：PC 与 Android 各自维护 `sync_records`（主键 `entity_type + entity_uuid`，字段 `action / op_uuid / payload_json / pending / updated_at`）。本地发生**明细新增/修改/删除**（含附件增删）记一条 `transaction` 同步记录；**资产台账手动新增/修改/删除**记一条 `asset` 同步记录（余额调整以累计 `manual_delta` 表达，不直接覆盖对方最终余额）；PC 端转账/还款记一条 `asset_transfer` 同步记录并携带手续费明细标识。明细派生出的余额变化与资产流水不单独记同步记录，两端应用同一条记录时使用同一套算法（`round2`、收支方向、撤销冲销、流水原因一致）。
+- 同步比对流程（`POST /sync/records`）：Android 上报本机全部同步记录（含 `pending` 标记）与用户手工冲突选择；PC 按优先级先应用资产/转账/明细记录并重算余额流水，再下发 PC 端新增或已修改的记录；两端 `op_uuid` 相同则互为确认并清除待同步标记；仅一端 `pending` 时自动覆盖旧基线；两端都为 `pending` 且 `op_uuid` 不同（或基线内容分叉）时判定冲突，双方保留各自版本并写入 `sync_conflicts`，不自动覆盖；处理完全部记录后 PC 返回权威 `assets / asset_ledgers / 分类` 快照，Android 据此校准余额与流水链。空账本 PC 或无记录的新设备会收到对方全部基线记录，历史数据可自动补齐。
+- 冲突处理：PC 设置页与 Android 设置页均展示待处理冲突的双方版本摘要；点击「用 PC 覆盖」会将 PC 版本标记为强制下发直到 Android 确认，点击「用 Android 覆盖」则 PC 立即应用 Android 版本并清除冲突，随后 Android 同步时确认清除待同步标记。管理接口：`GET /api/sync/conflicts`、`POST /api/sync/conflicts/resolve`。
+- 附件同步：明细记录 payload 携带附件元数据（`attachment_uuid / file_name / mime_type / size / created_at`），PC 处理 Android 记录后会返回需要上传的附件清单，Android 再调用 `/sync/attachments/upload` 上传二进制；PC 返回全部附件元数据，Android 对本地缺失文件调用 `/sync/attachments/download` 回拉。删除附件通过刷新所属明细的同步记录体现。
 - 移动端实现与联调步骤见 [`../mobile-app/README.md`](../mobile-app/README.md)（Android 模拟器访问宿主机用 `10.0.2.2:8765`）。
 
 ## 7. 相关入口

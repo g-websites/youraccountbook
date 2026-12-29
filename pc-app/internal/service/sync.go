@@ -9,6 +9,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -53,12 +56,13 @@ type pendingSyncCommand struct {
 
 // AndroidSnapshotIn Android 端上传给 PC 的完整账本快照（用于「从Android端初始化」）。
 type AndroidSnapshotIn struct {
-	RequestID         string               `json:"request_id"`
-	Transactions      []SyncSnapshotTxn    `json:"transactions"`
-	Assets            []SyncSnapshotAsset  `json:"assets"`
-	AssetLedgers      []SyncSnapshotLedger `json:"asset_ledgers"`
-	ExpenseCategories []string             `json:"expense_categories"`
-	IncomeCategories  []string             `json:"income_categories"`
+	RequestID         string                          `json:"request_id"`
+	Transactions      []SyncSnapshotTxn               `json:"transactions"`
+	Assets            []SyncSnapshotAsset             `json:"assets"`
+	AssetLedgers      []SyncSnapshotLedger            `json:"asset_ledgers"`
+	ExpenseCategories []string                        `json:"expense_categories"`
+	IncomeCategories  []string                        `json:"income_categories"`
+	Attachments       []models.SyncSnapshotAttachment `json:"attachments"`
 }
 
 type SyncSnapshotTxn struct {
@@ -68,6 +72,7 @@ type SyncSnapshotTxn struct {
 	Amount    float64 `json:"amount"`
 	Note      string  `json:"note"`
 	Date      string  `json:"date"`
+	Time      string  `json:"time"`
 	CreatedAt string  `json:"created_at"`
 	SyncUUID  string  `json:"sync_uuid"`
 }
@@ -240,12 +245,24 @@ func (m *SyncManager) clearPairingCode() {
 func (m *SyncManager) syncMux() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /sync/handshake", m.handleHandshake)
+	mux.HandleFunc("POST /sync/records", m.handleRecordsSync)
 	mux.HandleFunc("POST /sync/push", m.handlePush)
 	mux.HandleFunc("GET /sync/status", m.handleStatus)
 	mux.HandleFunc("POST /sync/status", m.handleStatus)
 	mux.HandleFunc("POST /sync/upload-snapshot", m.handleUploadSnapshot)
 	mux.HandleFunc("GET /sync/snapshot", m.handleSnapshot)
+	mux.HandleFunc("POST /sync/attachments/upload", m.handleUploadAttachment)
+	mux.HandleFunc("GET /sync/attachments/download", m.handleDownloadAttachment)
 	return mux
+}
+
+// currentRevision 读取当前 PC 端全量账本数据版本号。
+func (m *SyncManager) currentRevision() int64 {
+	var v int64
+	if err := m.svc.DB.QueryRow(`SELECT CAST(value AS INTEGER) FROM sync_meta WHERE "key" = 'revision'`).Scan(&v); err != nil {
+		return 0
+	}
+	return v
 }
 
 // Start 启动局域网同步服务器（绑定 0.0.0.0:port）。
@@ -468,7 +485,7 @@ func (m *SyncManager) handlePush(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 	results := make([]models.SyncResultOut, 0, len(in.Events))
 	for _, ev := range in.Events {
-		result, note := applySyncEvent(tx, ev, dev.DeviceID)
+		result, note := applySyncEvent(tx, ev, dev.DeviceID, m.svc.Paths.AttachmentsDir())
 		results = append(results, models.SyncResultOut{UUID: ev.UUID, Type: ev.Type, Result: result, Note: note})
 		if ev.Type != "asset.balance_fix" && ev.Type != "asset.transfer" && result != "duplicate" {
 			if err := syncRecordLog(tx, ev.UUID, ev.Type, dev.DeviceID, result, note); err != nil {
@@ -477,11 +494,115 @@ func (m *SyncManager) handlePush(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Android 事件合并完成后，以 PC 端资产余额为准重新校准流水链，确保后续全量快照一致。
+	if err := rebuildAssetLedgers(tx); err != nil {
+		WriteError(w, err)
+		return
+	}
 	if err := tx.Commit(); err != nil {
 		WriteError(w, err)
 		return
 	}
 	WriteJSON(w, 200, map[string]any{"ok": true, "batch_id": in.BatchID, "results": results})
+}
+
+// drainRequestBody 在提前返回响应前排空请求体。
+// Android 端使用固定长度流式上传附件，如果服务端未读完请求体就返回并关闭连接，
+// 客户端仍在写入时会直接抛出 Broken pipe，掩盖真正的错误信息（例如 401/409/duplicate）。
+func drainRequestBody(r *http.Request) {
+	if r == nil || r.Body == nil {
+		return
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, MaxAttachmentBytes+1024))
+	_ = r.Body.Close()
+}
+
+// handleUploadAttachment 接收 Android 端上传的附件二进制文件（原始请求体）。
+func (m *SyncManager) handleUploadAttachment(w http.ResponseWriter, r *http.Request) {
+	if _, err := m.authenticate(r); err != nil {
+		drainRequestBody(r)
+		WriteError(w, err)
+		return
+	}
+	attachmentUUID := strings.TrimSpace(r.Header.Get("X-Attachment-UUID"))
+	transactionUUID := strings.TrimSpace(r.Header.Get("X-Transaction-UUID"))
+	fileName := decodeSyncHeaderValue(r.Header.Get("X-Attachment-Name"))
+	mimeType := decodeSyncHeaderValue(r.Header.Get("X-Attachment-Mime"))
+	createdAt := strings.TrimSpace(r.Header.Get("X-Attachment-Created-At"))
+	if attachmentUUID == "" || transactionUUID == "" {
+		drainRequestBody(r)
+		WriteError(w, httpErr(422, "缺少附件或明细标识"))
+		return
+	}
+	if r.ContentLength > MaxAttachmentBytes {
+		drainRequestBody(r)
+		WriteError(w, httpErr(422, fmt.Sprintf("附件超过 %dMB 限制", MaxAttachmentBytes>>20)))
+		return
+	}
+	att, duplicate, err := m.svc.SaveSyncedAttachment(attachmentUUID, transactionUUID, fileName, mimeType, createdAt, r.Body)
+	if err != nil {
+		drainRequestBody(r)
+		WriteError(w, err)
+		return
+	}
+	if duplicate {
+		// 幂等分支未读取请求体，同样需要排空后再响应。
+		drainRequestBody(r)
+	}
+	WriteJSON(w, 200, map[string]any{"ok": true, "duplicate": duplicate, "attachment_id": att.ID})
+}
+
+// handleDownloadAttachment 返回 PC 端已保存的附件二进制内容，供 Android 端全量同步时回拉。
+func (m *SyncManager) handleDownloadAttachment(w http.ResponseWriter, r *http.Request) {
+	if _, err := m.authenticate(r); err != nil {
+		WriteError(w, err)
+		return
+	}
+	attachmentUUID := strings.TrimSpace(r.URL.Query().Get("uuid"))
+	if attachmentUUID == "" {
+		WriteError(w, httpErr(422, "缺少附件标识"))
+		return
+	}
+	var storedName, fileName, mimeType string
+	err := m.svc.DB.QueryRow(`SELECT stored_name, file_name, COALESCE(mime_type, '') FROM transaction_attachments WHERE sync_uuid = ?`, attachmentUUID).
+		Scan(&storedName, &fileName, &mimeType)
+	if err == sql.ErrNoRows {
+		WriteError(w, httpErr(404, "附件不存在"))
+		return
+	}
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	filePath := filepath.Join(m.svc.Paths.AttachmentsDir(), filepath.Base(storedName))
+	f, err := os.Open(filePath)
+	if err != nil {
+		WriteError(w, httpErr(404, "附件文件不存在"))
+		return
+	}
+	defer f.Close()
+	stat, err := f.Stat()
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = detectAttachmentMime(fileName, filePath)
+	}
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("X-Attachment-Name", url.QueryEscape(fileName))
+	http.ServeContent(w, r, fileName, stat.ModTime(), f)
+}
+
+func decodeSyncHeaderValue(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return ""
+	}
+	if decoded, err := url.QueryUnescape(v); err == nil {
+		return strings.TrimSpace(decoded)
+	}
+	return v
 }
 
 func (m *SyncManager) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -543,13 +664,15 @@ func (m *SyncManager) handleStatus(w http.ResponseWriter, r *http.Request) {
 		expiresAt = models.DBToISO(dev.ExpiresAt)
 	}
 	resp := map[string]any{
-		"ok":              true,
-		"device":          deviceName,
-		"total_events":    total,
-		"accepted_events": accepted,
-		"last_sync":       lastSync,
-		"expires_at":      expiresAt,
-		"online":          online,
+		"ok":               true,
+		"device":           deviceName,
+		"total_events":     total,
+		"accepted_events":  accepted,
+		"last_sync":        lastSync,
+		"expires_at":       expiresAt,
+		"online":           online,
+		"revision":         m.currentRevision(),
+		"records_revision": currentRecordsRevision(db),
 	}
 	if cmdType, cmdID := m.getCommand(dev.DeviceID); cmdType != "" {
 		resp["command"] = cmdType
@@ -594,7 +717,11 @@ func (s *Service) applyAndroidSnapshot(in *AndroidSnapshotIn) (*SyncInitFromAndr
 		return nil, err
 	}
 	defer tx.Rollback()
-	for _, table := range []string{"transactions", "asset_ledgers", "assets", "sync_log"} {
+	storedAtts, err := allAttachmentStoredNames(tx)
+	if err != nil {
+		return nil, err
+	}
+	for _, table := range []string{"transaction_attachments", "transactions", "asset_ledgers", "assets", "sync_log", "sync_records", "sync_conflicts"} {
 		if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {
 			return nil, err
 		}
@@ -614,7 +741,10 @@ func (s *Service) applyAndroidSnapshot(in *AndroidSnapshotIn) (*SyncInitFromAndr
 		if createdAt == "" {
 			createdAt = models.NowDB()
 		}
-		res, err := tx.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid) VALUES (?, ?, ?, ?, ?, ?)`,
+		if strings.TrimSpace(a.SyncUUID) == "" {
+			a.SyncUUID = newUUID()
+		}
+		res, err := tx.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid, sync_opening_balance, sync_manual_delta) VALUES (?, ?, ?, ?, ?, ?, NULL, 0)`,
 			name, kind, round2(a.Balance), a.Note, createdAt, a.SyncUUID)
 		if err != nil {
 			return nil, err
@@ -663,12 +793,19 @@ func (s *Service) applyAndroidSnapshot(in *AndroidSnapshotIn) (*SyncInitFromAndr
 		if createdAt == "" {
 			createdAt = models.NowDB()
 		}
-		if _, err := tx.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, created_at, sync_uuid)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			kind, TrimSpace(t.Category), channel, round2(t.Amount), t.Note, TrimSpace(t.Date), createdAt, t.SyncUUID); err != nil {
+		if strings.TrimSpace(t.SyncUUID) == "" {
+			t.SyncUUID = newUUID()
+		}
+		txTime := resolveTransactionTime(t.Time, TrimSpace(t.Date), "", "", createdAt)
+		if _, err := tx.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, time, created_at, sync_uuid)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			kind, TrimSpace(t.Category), channel, round2(t.Amount), t.Note, TrimSpace(t.Date), txTime, createdAt, t.SyncUUID); err != nil {
 			return nil, err
 		}
 		txnCount++
+	}
+	if err := rebuildAllAssetLedgers(tx); err != nil {
+		return nil, err
 	}
 	cleanList := func(items []string) []string {
 		out := make([]string, 0, len(items))
@@ -698,6 +835,8 @@ func (s *Service) applyAndroidSnapshot(in *AndroidSnapshotIn) (*SyncInitFromAndr
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	s.removeAttachmentFiles(storedAtts)
+	s.seedSyncBaseline()
 	return &SyncInitFromAndroidOut{OK: true, Transactions: txnCount, Assets: assetCount, Ledgers: ledgerCount}, nil
 }
 
@@ -720,22 +859,25 @@ func (m *SyncManager) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	db := m.svc.DB
 	txns := []map[string]any{}
-	rows, err := db.Query(`SELECT kind, category, channel, amount, COALESCE(note, ''), date, COALESCE(created_at, ''), COALESCE(sync_uuid, '') FROM transactions ORDER BY date, id`)
+	rows, err := db.Query(`SELECT kind, category, channel, amount, COALESCE(note, ''), date, COALESCE(time, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, '') FROM transactions ORDER BY date, COALESCE(time, ''), id`)
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
 	for rows.Next() {
-		var kind, category, channel, note, date, createdAt, syncUUID string
+		var kind, category, channel, note, date, txTime, createdAt, syncUUID string
 		var amount float64
-		if err := rows.Scan(&kind, &category, &channel, &amount, &note, &date, &createdAt, &syncUUID); err != nil {
+		if err := rows.Scan(&kind, &category, &channel, &amount, &note, &date, &txTime, &createdAt, &syncUUID); err != nil {
 			rows.Close()
 			WriteError(w, err)
 			return
 		}
+		if strings.TrimSpace(txTime) == "" {
+			txTime = models.TimePartDB(createdAt)
+		}
 		txns = append(txns, map[string]any{
 			"kind": kind, "category": category, "channel": channel, "amount": amount,
-			"note": note, "date": date,
+			"note": note, "date": date, "time": txTime,
 			"created_at": models.DBToSpace(createdAt),
 			"sync_uuid":  syncUUID,
 		})
@@ -793,16 +935,50 @@ func (m *SyncManager) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	rows.Close()
 
+	attachments := []map[string]any{}
+	rows, err = db.Query(`SELECT COALESCE(a.sync_uuid, ''), COALESCE(t.sync_uuid, ''), a.file_name, a.mime_type, a.size, COALESCE(a.created_at, '')
+		FROM transaction_attachments a JOIN transactions t ON t.id = a.transaction_id ORDER BY a.id`)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	for rows.Next() {
+		var attachmentUUID, transactionUUID, fileName, mimeType, createdAt string
+		var size int64
+		if err := rows.Scan(&attachmentUUID, &transactionUUID, &fileName, &mimeType, &size, &createdAt); err != nil {
+			rows.Close()
+			WriteError(w, err)
+			return
+		}
+		attachments = append(attachments, map[string]any{
+			"attachment_uuid":       attachmentUUID,
+			"transaction_sync_uuid": transactionUUID,
+			"file_name":             fileName,
+			"mime_type":             mimeType,
+			"size":                  size,
+			"created_at":            models.DBToSpace(createdAt),
+		})
+	}
+	rows.Close()
+
 	WriteJSON(w, 200, map[string]any{
 		"ok":                 true,
 		"schema_version":     SyncSchemaVersion,
+		"revision":           m.currentRevision(),
+		"records_revision":   currentRecordsRevision(db),
 		"synced_at":          models.NowISO(),
 		"transactions":       txns,
 		"assets":             assets,
 		"asset_ledgers":      ledgers,
+		"attachments":        attachments,
 		"expense_categories": m.settingListForSnapshot("expense_categories"),
 		"income_categories":  m.settingListForSnapshot("income_categories"),
 	})
+}
+
+// rebuildAssetLedgers 按明细记账时间统一重建全部资产的资产流水与余额。
+func rebuildAssetLedgers(q querier) error {
+	return rebuildAllAssetLedgers(q)
 }
 
 // ---------- 事件应用（对应 1.0 _apply_sync_event） ----------
@@ -833,8 +1009,8 @@ func syncEnsureAsset(q querier, name string) (*models.Asset, error) {
 		return nil, err
 	}
 	now := models.NowDB()
-	res, err := q.Exec(`INSERT INTO assets (name, kind, balance, note, created_at) VALUES (?, ?, ?, ?, ?)`,
-		name, inferAssetKind(name), 0.0, "", now)
+	res, err := q.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid) VALUES (?, ?, ?, ?, ?, ?)`,
+		name, inferAssetKind(name), 0.0, "", now, newUUID())
 	if err != nil {
 		return nil, err
 	}
@@ -866,9 +1042,9 @@ func syncRecordLog(q querier, eventUUID, eventType, deviceID, result, note strin
 func getTransactionBySyncUUID(q querier, uuid string) (*models.Transaction, error) {
 	var t models.Transaction
 	var note sql.NullString
-	err := q.QueryRow(`SELECT id, kind, category, channel, amount, note, date, COALESCE(created_at, ''), COALESCE(sync_uuid, '')
+	err := q.QueryRow(`SELECT id, kind, category, channel, amount, note, date, COALESCE(time, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, '')
 		FROM transactions WHERE sync_uuid = ?`, uuid).
-		Scan(&t.ID, &t.Kind, &t.Category, &t.Channel, &t.Amount, &note, &t.Date, &t.CreatedAt, &t.SyncUUID)
+		Scan(&t.ID, &t.Kind, &t.Category, &t.Channel, &t.Amount, &note, &t.Date, &t.Time, &t.CreatedAt, &t.SyncUUID)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -879,7 +1055,7 @@ func getTransactionBySyncUUID(q querier, uuid string) (*models.Transaction, erro
 	return &t, nil
 }
 
-func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string) (result string, note string) {
+func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string, attachmentsDir ...string) (result string, note string) {
 	uuid := TrimSpace(ev.UUID)
 	etype := TrimSpace(ev.Type)
 	payload := ev.Payload
@@ -925,8 +1101,9 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string) (result s
 		noteVal := toStr(payload["note"])
 		date := toStr(payload["date"])
 		now := models.NowDB()
-		res, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, created_at, sync_uuid)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, kind, category, channel, amount, noteVal, date, now, uuid)
+		syncTime := resolveTransactionTime(toStr(payload["time"]), date, "", "", now)
+		res, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, time, created_at, sync_uuid)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, kind, category, channel, amount, noteVal, date, syncTime, now, uuid)
 		if err != nil {
 			return "rejected", fmt.Sprintf("处理异常：%v", err)
 		}
@@ -955,8 +1132,9 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string) (result s
 			}
 			category := toStr(payload["category"])
 			now := models.NowDB()
-			res, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, created_at, sync_uuid)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, newKind, category, newChannel, newAmount, noteVal, dateVal, now, uuid)
+			syncTime := resolveTransactionTime(toStr(payload["time"]), dateVal, "", "", now)
+			res, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, time, created_at, sync_uuid)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, newKind, category, newChannel, newAmount, noteVal, dateVal, syncTime, now, uuid)
 			if err != nil {
 				return "rejected", fmt.Sprintf("处理异常：%v", err)
 			}
@@ -990,8 +1168,9 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string) (result s
 		if newDate == "" {
 			newDate = item.Date
 		}
-		if _, err := q.Exec(`UPDATE transactions SET kind = ?, category = ?, channel = ?, amount = ?, note = ?, date = ? WHERE id = ?`,
-			newKind, newCategory, newChannel, newAmount, noteVal, newDate, item.ID); err != nil {
+		newTime := resolveTransactionTime(toStr(payload["time"]), newDate, item.Date, item.Time, item.CreatedAt)
+		if _, err := q.Exec(`UPDATE transactions SET kind = ?, category = ?, channel = ?, amount = ?, note = ?, date = ?, time = ? WHERE id = ?`,
+			newKind, newCategory, newChannel, newAmount, noteVal, newDate, newTime, item.ID); err != nil {
 			return "rejected", fmt.Sprintf("处理异常：%v", err)
 		}
 		return "accepted", ""
@@ -1007,8 +1186,32 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string) (result s
 		if err := adjustAssetBalance(q, item.Channel, item.Kind, item.Amount, true, item.Category, "transaction", &item.ID, item.Note); err != nil {
 			return "rejected", errDetail(err)
 		}
+		storedAtts, err := deleteAttachmentsForTransaction(q, item.ID)
+		if err != nil {
+			return "rejected", fmt.Sprintf("处理异常：%v", err)
+		}
 		if _, err := q.Exec(`DELETE FROM transactions WHERE id = ?`, item.ID); err != nil {
 			return "rejected", fmt.Sprintf("处理异常：%v", err)
+		}
+		if len(attachmentsDir) > 0 {
+			removeStoredAttachmentFiles(attachmentsDir[0], storedAtts)
+		}
+		return "accepted", ""
+
+	case "attachment.delete":
+		attachmentUUID := TrimSpace(toStr(payload["attachment_uuid"]))
+		if attachmentUUID == "" {
+			return "rejected", "缺少附件标识"
+		}
+		storedAtt, err := deleteAttachmentBySyncUUID(q, attachmentUUID)
+		if err != nil {
+			return "rejected", fmt.Sprintf("处理异常：%v", err)
+		}
+		if storedAtt == "" {
+			return "duplicate", "附件不存在（已删）"
+		}
+		if len(attachmentsDir) > 0 {
+			removeStoredAttachmentFiles(attachmentsDir[0], []string{storedAtt})
 		}
 		return "accepted", ""
 
@@ -1136,9 +1339,10 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string) (result s
 			if feeDate == "" {
 				feeDate = todayISO()
 			}
-			res, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, created_at, sync_uuid)
-				VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-				"expense", feeCategory, source, fee, feeNote, feeDate, now, uuid+"_fee")
+			feeTime := resolveTransactionTime(toStr(payload["time"]), feeDate, "", "", now)
+			res, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, time, created_at, sync_uuid)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				"expense", feeCategory, source, fee, feeNote, feeDate, feeTime, now, uuid+"_fee")
 			if err != nil {
 				return "rejected", fmt.Sprintf("处理异常：%v", err)
 			}

@@ -35,6 +35,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/transactions", s.listTransactions)
 	mux.HandleFunc("PUT /api/transactions/{id}", s.updateTransaction)
 	mux.HandleFunc("DELETE /api/transactions/{id}", s.deleteTransaction)
+	mux.HandleFunc("GET /api/transactions/{id}/attachments", s.listTransactionAttachments)
+	mux.HandleFunc("POST /api/transactions/{id}/attachments", s.addTransactionAttachments)
+	mux.HandleFunc("DELETE /api/attachments/{id}", s.deleteAttachment)
 
 	// 资产台账与流水
 	mux.HandleFunc("GET /api/assets", s.listAssets)
@@ -95,8 +98,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/sync/devices/{id}/validity", s.syncDeviceValidity)
 	mux.HandleFunc("POST /api/sync/devices/{id}/init-from-android", s.syncInitFromAndroid)
 	mux.HandleFunc("DELETE /api/sync/devices/{id}", s.syncRevokeDevice)
+	mux.HandleFunc("GET /api/sync/conflicts", s.syncConflicts)
+	mux.HandleFunc("POST /api/sync/conflicts/resolve", s.syncResolveConflict)
 
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.Svc != nil && s.Svc.ReadOnly && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			service.WriteError(w, service.Errf(403, "归档账本为只读，不能修改数据"))
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 // ---------- 进程内桥接（Wails 绑定调用） ----------
@@ -778,4 +789,31 @@ func (s *Server) syncRevokeDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	service.WriteJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) syncConflicts(w http.ResponseWriter, r *http.Request) {
+	out, err := s.Svc.PCSyncConflicts()
+	if err != nil {
+		writeErr(w, err, s.logf)
+		return
+	}
+	service.WriteJSON(w, 200, out)
+}
+
+func (s *Server) syncResolveConflict(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		EntityType string `json:"entity_type"`
+		EntityUUID string `json:"entity_uuid"`
+		Choice     string `json:"choice"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, err, s.logf)
+		return
+	}
+	out, err := s.Svc.ResolveSyncConflict(in.EntityType, in.EntityUUID, in.Choice)
+	if err != nil {
+		writeErr(w, err, s.logf)
+		return
+	}
+	service.WriteJSON(w, 200, out)
 }

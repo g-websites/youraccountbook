@@ -101,7 +101,41 @@ func validateTransactionIn(in models.TransactionIn) error {
 	if in.Date == "" {
 		return httpErr(422, "date: 字段必填")
 	}
+	if strings.TrimSpace(in.Time) != "" {
+		if _, ok := models.NormalizeTimeOfDay(in.Time); !ok {
+			return httpErr(422, "time: 格式应为 HH:mm:ss")
+		}
+	}
 	return nil
+}
+
+func resolveTransactionTime(inTime, date, oldDate, oldTime, oldCreatedAt string) string {
+	if strings.TrimSpace(inTime) != "" {
+		if t, ok := models.NormalizeTimeOfDay(inTime); ok {
+			return t
+		}
+	}
+	if strings.TrimSpace(oldTime) != "" {
+		if t, ok := models.NormalizeTimeOfDay(oldTime); ok && t != "" {
+			return t
+		}
+	}
+	if strings.TrimSpace(oldCreatedAt) != "" {
+		return models.TimePartDB(oldCreatedAt)
+	}
+	if strings.TrimSpace(date) == todayISO() {
+		return models.NowTimeDB()
+	}
+	return "00:00:00"
+}
+
+func requireAssetChannel(q querier, channel string) error {
+	var id int64
+	err := q.QueryRow(`SELECT id FROM assets WHERE name = ?`, channel).Scan(&id)
+	if err == sql.ErrNoRows {
+		return httpErr(400, fmt.Sprintf("资产账户“%s”不存在，请先在资产台账登记该账户", channel))
+	}
+	return err
 }
 
 // CreateTransaction 对应 POST /api/transactions。
@@ -114,10 +148,15 @@ func (s *Service) CreateTransaction(in models.TransactionIn) (*models.Transactio
 		return nil, err
 	}
 	defer tx.Rollback()
+	if err := requireAssetChannel(tx, in.Channel); err != nil {
+		return nil, err
+	}
 	now := models.NowDB()
-	res, err := tx.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		in.Kind, in.Category, in.Channel, in.Amount, in.Note, in.Date, now)
+	txUUID := newUUID()
+	txTime := resolveTransactionTime(in.Time, in.Date, "", "", "")
+	res, err := tx.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, time, created_at, sync_uuid)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		in.Kind, in.Category, in.Channel, in.Amount, in.Note, in.Date, txTime, now, txUUID)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +164,10 @@ func (s *Service) CreateTransaction(in models.TransactionIn) (*models.Transactio
 	if err != nil {
 		return nil, err
 	}
-	if err := adjustAssetBalance(tx, in.Channel, in.Kind, in.Amount, false, in.Category, "transaction", &id, in.Note); err != nil {
+	if err := rebuildAssetLedgerByName(tx, in.Channel); err != nil {
+		return nil, err
+	}
+	if err := recordTransactionLocal(tx, txUUID, "upsert"); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -133,7 +175,8 @@ func (s *Service) CreateTransaction(in models.TransactionIn) (*models.Transactio
 	}
 	return &models.TransactionOut{
 		Kind: in.Kind, Category: in.Category, Channel: in.Channel, Amount: in.Amount,
-		Note: in.Note, Date: in.Date, ID: id, CreatedAt: models.DBToISO(now),
+		Note: in.Note, Date: in.Date, Time: txTime, ID: id, CreatedAt: models.DBToISO(now),
+		Attachments: []models.AttachmentOut{},
 	}, nil
 }
 
@@ -223,8 +266,8 @@ func minInt(a, b int) int {
 }
 
 func scanTransactions(q querier, where string, args ...any) ([]models.Transaction, error) {
-	rows, err := q.Query(`SELECT id, kind, category, channel, amount, note, date, COALESCE(created_at, ''), COALESCE(sync_uuid, '')
-		FROM transactions`+where+` ORDER BY date DESC, id DESC`, args...)
+	rows, err := q.Query(`SELECT id, kind, category, channel, amount, note, date, COALESCE(time, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, '')
+		FROM transactions`+where+` ORDER BY date DESC, COALESCE(time, '') DESC, id DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -233,7 +276,7 @@ func scanTransactions(q querier, where string, args ...any) ([]models.Transactio
 	for rows.Next() {
 		var t models.Transaction
 		var note sql.NullString
-		if err := rows.Scan(&t.ID, &t.Kind, &t.Category, &t.Channel, &t.Amount, &note, &t.Date, &t.CreatedAt, &t.SyncUUID); err != nil {
+		if err := rows.Scan(&t.ID, &t.Kind, &t.Category, &t.Channel, &t.Amount, &note, &t.Date, &t.Time, &t.CreatedAt, &t.SyncUUID); err != nil {
 			return nil, err
 		}
 		t.Note = models.NullStr(note)
@@ -242,10 +285,14 @@ func scanTransactions(q querier, where string, args ...any) ([]models.Transactio
 	return items, rows.Err()
 }
 
-func transactionOut(t models.Transaction) models.TransactionOut {
+func transactionOut(t models.Transaction, atts []models.AttachmentOut) models.TransactionOut {
+	if atts == nil {
+		atts = []models.AttachmentOut{}
+	}
 	return models.TransactionOut{
 		Kind: t.Kind, Category: t.Category, Channel: t.Channel, Amount: t.Amount,
-		Note: t.Note, Date: t.Date, ID: t.ID, CreatedAt: models.DBToISO(t.CreatedAt),
+		Note: t.Note, Date: t.Date, Time: t.Time, ID: t.ID, CreatedAt: models.DBToISO(t.CreatedAt),
+		Attachments: atts,
 	}
 }
 
@@ -256,9 +303,13 @@ func (s *Service) ListTransactions(f TransactionFilter) ([]models.TransactionOut
 	if err != nil {
 		return nil, err
 	}
+	attMap, err := allAttachments(s.DB)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]models.TransactionOut, 0, len(items))
 	for _, it := range items {
-		out = append(out, transactionOut(it))
+		out = append(out, transactionOut(it, attMap[it.ID]))
 	}
 	return out, nil
 }
@@ -272,9 +323,9 @@ func (s *Service) ListTransactionRows(f TransactionFilter) ([]models.Transaction
 func getTransaction(q querier, id int64) (*models.Transaction, error) {
 	var t models.Transaction
 	var note sql.NullString
-	err := q.QueryRow(`SELECT id, kind, category, channel, amount, note, date, COALESCE(created_at, ''), COALESCE(sync_uuid, '')
+	err := q.QueryRow(`SELECT id, kind, category, channel, amount, note, date, COALESCE(time, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, '')
 		FROM transactions WHERE id = ?`, id).
-		Scan(&t.ID, &t.Kind, &t.Category, &t.Channel, &t.Amount, &note, &t.Date, &t.CreatedAt, &t.SyncUUID)
+		Scan(&t.ID, &t.Kind, &t.Category, &t.Channel, &t.Amount, &note, &t.Date, &t.Time, &t.CreatedAt, &t.SyncUUID)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -302,18 +353,18 @@ func (s *Service) UpdateTransaction(id int64, in models.TransactionIn) (*models.
 	if item == nil {
 		return nil, httpErr(404, "记录不存在")
 	}
-	// 只有金额/渠道/类型变化才动资产余额与流水
-	moneyChanged := item.Channel != in.Channel || item.Kind != in.Kind || round2(item.Amount) != round2(in.Amount)
-	if moneyChanged {
-		if err := adjustAssetBalance(tx, item.Channel, item.Kind, item.Amount, true, item.Category, "transaction", &item.ID, item.Note); err != nil {
-			return nil, err
-		}
-		if err := adjustAssetBalance(tx, in.Channel, in.Kind, in.Amount, false, in.Category, "transaction", &item.ID, in.Note); err != nil {
-			return nil, err
-		}
+	if err := requireAssetChannel(tx, in.Channel); err != nil {
+		return nil, err
 	}
-	if _, err := tx.Exec(`UPDATE transactions SET kind = ?, category = ?, channel = ?, amount = ?, note = ?, date = ? WHERE id = ?`,
-		in.Kind, in.Category, in.Channel, in.Amount, in.Note, in.Date, id); err != nil {
+	txTime := resolveTransactionTime(in.Time, in.Date, item.Date, item.Time, item.CreatedAt)
+	if _, err := tx.Exec(`UPDATE transactions SET kind = ?, category = ?, channel = ?, amount = ?, note = ?, date = ?, time = ? WHERE id = ?`,
+		in.Kind, in.Category, in.Channel, in.Amount, in.Note, in.Date, txTime, id); err != nil {
+		return nil, err
+	}
+	if err := rebuildAssetLedgersForNames(tx, item.Channel, in.Channel); err != nil {
+		return nil, err
+	}
+	if err := recordTransactionLocal(tx, item.SyncUUID, "upsert"); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -321,9 +372,13 @@ func (s *Service) UpdateTransaction(id int64, in models.TransactionIn) (*models.
 	}
 	updated := &models.Transaction{
 		ID: item.ID, Kind: in.Kind, Category: in.Category, Channel: in.Channel,
-		Amount: in.Amount, Note: in.Note, Date: in.Date, CreatedAt: item.CreatedAt, SyncUUID: item.SyncUUID,
+		Amount: in.Amount, Note: in.Note, Date: in.Date, Time: txTime, CreatedAt: item.CreatedAt, SyncUUID: item.SyncUUID,
 	}
-	out := transactionOut(*updated)
+	atts, err := listAttachments(s.DB, id)
+	if err != nil {
+		return nil, err
+	}
+	out := transactionOut(*updated, atts)
 	return &out, nil
 }
 
@@ -341,11 +396,22 @@ func (s *Service) DeleteTransaction(id int64) error {
 	if item == nil {
 		return httpErr(404, "记录不存在")
 	}
-	if err := adjustAssetBalance(tx, item.Channel, item.Kind, item.Amount, true, item.Category, "transaction", &item.ID, item.Note); err != nil {
+	storedAtts, err := deleteAttachmentsForTransaction(tx, id)
+	if err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM transactions WHERE id = ?`, id); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := rebuildAssetLedgerByName(tx, item.Channel); err != nil {
+		return err
+	}
+	if err := recordTransactionLocal(tx, item.SyncUUID, "delete"); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.removeAttachmentFiles(storedAtts)
+	return nil
 }
