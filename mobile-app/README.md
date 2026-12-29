@@ -1,14 +1,14 @@
 # 只为你记账 · Android 移动端（mobile-app）
 
-原生 Java + WebView + SQLite 实现的 Android 应用（无 Gradle / AndroidX 依赖，可离线工具链构建），当前版本 **2.1.2**。仅包含：**资产台账、资产流水、明细账本、统计报表、业务配置**，并在「设置」内连接 PC 端配对同步。
+原生 Java + WebView + SQLite 实现的 Android 应用（无 Gradle / AndroidX 依赖，可离线工具链构建），当前版本 **2.2.0**。仅包含：**资产台账、资产流水、明细账本、统计报表、业务配置**，并在「设置」内连接 PC 端配对同步。
 
 ## 功能
 
 | Tab | 说明 |
 |-----|------|
 | 资产台账（含资产流水） | 总资产卡片、账户卡片；点击账户卡片进入该账户的资产流水（余额变动、原因、时间），可返回账户列表；支持新增账户、调整余额 / 类型 / 备注 |
-| 明细账本 | 顶部仅保留关键词搜索 +「更多筛选」抽屉（月份 / 类型 / 分类，应用 / 重置）；收支汇总；记录按日期分组卡片展示，同日明细用分割线隔开；点击记录可编辑 / 删除；带附件的记录显示 `📎数量` 标记 |
-| 记一笔 | 底部导航正中间按钮，点击先弹出类型选择（支出 / 收入），选择后进入记账页面（类型由选择结果确定，页面内不再提供类型切换标签，标题显示当前类型）；页面内以「记账 / 附件」两个标签页切换，附件标签页可为该笔明细拍照或一次选择多个图片 / PDF 等附件，单个不超过 20MB、每笔最多 20 个。点击附件可在应用内预览：图片支持多张一起切换（按钮或左右滑动），PDF 支持逐页渲染预览；待上传的图片 / PDF 也可点击预览，不支持的类型保存后调用系统应用打开 |
+| 明细账本 | 顶部仅保留关键词搜索 +「更多筛选」抽屉（月份 / 类型 / 分类，应用 / 重置）；收支汇总；记录按日期分组卡片展示，同日明细用分割线隔开；普通点击进入编辑 / 删除，长按直接打开与编辑页布局一致的只读「明细详情」页（不能修改，可查看附件）；带附件的记录显示 `📎数量` 标记 |
+| 记一笔 | 底部导航正中间按钮，点击先弹出类型选择（支出 / 收入），选择后进入记账页面（类型由选择结果确定，页面内不再提供类型切换标签，标题显示当前类型）；页面内以「记账 / 附件」两个标签页切换，弹窗高度固定、切换标签不跳动，标签内容区内部滚动，底部按钮固定；记账时间支持精确到时分秒，日期与时间在同一个面板内选择，时分秒支持手动输入以及长按快速下拉滑动选择；补记历史时间时按该时间重新计算之后的资产流水；附件标签页可为该笔明细拍照或一次选择多个图片 / PDF 等附件，单个不超过 20MB、每笔最多 20 个。点击附件可在应用内预览：图片支持多张一起切换（按钮或左右滑动），PDF 支持逐页渲染预览；待上传的图片 / PDF 也可点击预览，不支持的类型保存后调用系统应用打开 |
 | 统计报表 | 月报 / 年报，支出 / 收入 / 结余卡片，「收支渠道统计 / 收支分类统计」两个 Tab，4 个 SVG 环形饼图 |
 | 设置 | 连接 PC 端（IP、端口、配对码、设备名）；已连接后展示地址、有效期、最近同步、待同步 / 失败 / 已同步计数，可立即同步、从 PC 初始化、断开连接；存在同步冲突时展示 PC 版本与本机版本摘要，支持逐条点击「用 PC 覆盖本机」或「用本机覆盖 PC」；业务配置（支出 / 收入分类增删与保存）；关于 |
 
@@ -47,8 +47,8 @@ mobile-app/
 
 ```powershell
 cd mobile-app
-.\build-apk.ps1                 # 默认版本自动读取 pc-app/wails.json 的 productVersion（与 PC 端一致，当前 2.1.2）
-.\build-apk.ps1 -Version 2.1.2  # 一般无需手动指定：升级 PC 版本后重新执行脚本即可同步
+.\build-apk.ps1                 # 默认版本自动读取 pc-app/wails.json 的 productVersion（与 PC 端一致，当前 2.2.0）
+.\build-apk.ps1 -Version 2.2.0  # 一般无需手动指定：升级 PC 版本后重新执行脚本即可同步
 ```
 
 依赖：Android SDK `D:\Android\sdk`（`platforms/android-34`、`build-tools/34.0.0`）、JDK 17+（本机使用 `D:\software\java\java17`；脚本也兼容 `D:\newsoft\java8` + `D:\newsoft\jdk-21.0.12.1` 组合）、调试签名 `%USERPROFILE%\.android\debug.keystore`（脚本会自动生成）。脚本输出 `dist\只为你记账-<channel>-<版本>.apk`。
@@ -56,7 +56,7 @@ cd mobile-app
 安装到模拟器 / 真机：
 
 ```powershell
-& "D:\Android\sdk\platform-tools\adb.exe" -s emulator-5554 install -r "dist\只为你记账-release-2.1.2.apk"
+& "D:\Android\sdk\platform-tools\adb.exe" -s emulator-5554 install -r "dist\只为你记账-release-2.2.0.apk"
 & "D:\Android\sdk\platform-tools\adb.exe" -s emulator-5554 shell am start -n com.xiaoxiao.accountbook/.MainActivity
 ```
 
@@ -80,7 +80,7 @@ cd mobile-app
 
 ## 版本规范
 
-- 版本号与 PC 端保持一致：`build-apk.ps1` 默认读取 `../pc-app/wails.json` 的 `info.productVersion`，APK 文件名、`versionName`、`versionCode`（2.1.2 → 20102）以及 App 内「关于 → 版本」同步更新；升级 PC 版本后直接重新执行脚本即可。
+- 版本号与 PC 端保持一致：`build-apk.ps1` 默认读取 `../pc-app/wails.json` 的 `info.productVersion`，APK 文件名、`versionName`、`versionCode`（2.2.0 → 20200）以及 App 内「关于 → 版本」同步更新；升级 PC 版本后直接重新执行脚本即可。
 - 开发版本：`只为你记账-debug-<版本>.apk`，开发阶段只递增最后一位数字。
 - 发行版本：`只为你记账-release-<版本>.apk`，仅在明确发行指令后生成。
 
@@ -88,7 +88,7 @@ cd mobile-app
 
 - 调试包：`pwsh -File build-apk.ps1` → `dist\只为你记账-debug-<版本>.apk`（debug.keystore 签名）。测试包使用独立包名 `com.xiaoxiao.accountbook.test`、应用名「只为你记账测试」、FileProvider authority `com.xiaoxiao.accountbook.test.files`，可与正式包 `com.xiaoxiao.accountbook` 同时安装，SQLite、附件与偏好数据互相独立，不会覆盖或清除正式包数据。
 - 正式版：`pwsh -File build-apk.ps1 -Channel release` → `dist\只为你记账-release-<版本>.apk`，沿用 `pc-app\wails.json` 的版本号，使用 `D:\psoftware\keystoreManager\data\youraccountbook\keystore\accountbook-release.jks` 正式签名（配置见同目录 `keystore.properties`；脚本依次查找 `ACCOUNTBOOK_KEYSTORE_PROPERTIES` 环境变量、`mobile-app\keystore.properties`、该管理器目录。后续升级包必须使用同一签名）。
-- 当前正式版 2.1.2 本地产物为 `dist\只为你记账-release-2.1.2.apk`，GitHub Release 上传时重命名为 `youraccountbook-release-2.1.2.apk`。
+- 当前正式版 2.2.0 本地产物为 `dist\只为你记账-release-2.2.0.apk`，GitHub Release 上传时重命名为 `youraccountbook-release-2.2.0.apk`。
 - 只有收到明确的发行指令后才允许打正式版。
 
 ## 相关入口
