@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
 <title>只为你记账</title>
-<link rel="stylesheet" href="style.css?v=__APP_VERSION__-20261229c" />
+<link rel="stylesheet" href="style.css?v=__APP_VERSION__-20261229h" />
 </head>
 <body>
 <div class="app-shell">
@@ -185,12 +185,10 @@
         <button type="button" class="tx-tab" data-tx-tab="attachments" role="tab" aria-selected="false">附件<span class="tx-tab-count" id="txAttachmentTabCount" style="display:none">0</span></button>
       </div>
       <div class="tx-tab-pane active" data-tx-pane="form">
-        <label>金额<input name="amount" type="number" step="0.01" inputmode="decimal" placeholder="0.00" /></label>
-        <div class="two-col">
-          <label>分类<div class="combo-box" id="txCategoryCombo"><input name="category" maxlength="30" placeholder="手动输入或选择分类" autocomplete="off" /><button type="button" class="combo-arrow" id="txCategoryArrow" tabindex="-1">▾</button><div class="combo-list" id="txCategoryList"></div></div></label>
-          <label>渠道账户<select name="channel"></select></label>
-        </div>
+        <label>分类<input name="category" id="txCategoryInput" maxlength="30" placeholder="点击手动输入，长按选择历史分类" autocomplete="off" /></label>
         <label>记账时间<input name="datetime" id="txDateTime" type="text" readonly inputmode="none" placeholder="请选择记账时间" /></label>
+        <label>金额<input name="amount" type="number" step="0.01" inputmode="decimal" placeholder="0.00" /></label>
+        <label>渠道账户<select name="channel"></select></label>
         <label>备注<input name="note" maxlength="100" placeholder="选填" /></label>
       </div>
       <div class="tx-tab-pane" data-tx-pane="attachments">
@@ -244,6 +242,17 @@
   </div>
 </div>
 
+<!-- 长按分类输入框：从底部选择历史分类 -->
+<div class="modal-backdrop category-picker" id="txCategoryPickerModal">
+  <div class="modal-sheet category-picker-sheet">
+    <div class="modal-head"><h2 id="txCategoryPickerTitle">选择历史分类</h2><button class="icon-btn" type="button" data-close="txCategoryPickerModal">×</button></div>
+    <div class="category-picker-list" id="txCategoryPickerList"></div>
+    <div class="modal-actions">
+      <button class="secondary-btn" type="button" data-close="txCategoryPickerModal">取消</button>
+    </div>
+  </div>
+</div>
+
 <!-- 记账时间选择：日期与时分秒在同一个面板内一次选完 -->
 <div class="modal-backdrop dt-picker-backdrop" id="dtPickerModal">
   <div class="modal-sheet dt-picker-sheet">
@@ -257,32 +266,18 @@
       <div class="dt-weekdays"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div>
       <div class="dt-days" id="dtDays"></div>
     </div>
-    <div class="dt-time-row">
-      <span class="dt-time-label">时间</span>
-      <div class="dt-time-field"><input id="dtHour" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="2" autocomplete="off" aria-label="时" placeholder="--" /><span class="dt-time-unit">时</span><span class="dt-touch-layer" data-for="dtHour" aria-hidden="true"></span></div>
-      <div class="dt-time-field"><input id="dtMinute" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="2" autocomplete="off" aria-label="分" placeholder="--" /><span class="dt-time-unit">分</span><span class="dt-touch-layer" data-for="dtMinute" aria-hidden="true"></span></div>
-      <div class="dt-time-field"><input id="dtSecond" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="2" autocomplete="off" aria-label="秒" placeholder="--" /><span class="dt-time-unit">秒</span><span class="dt-touch-layer" data-for="dtSecond" aria-hidden="true"></span></div>
+    <div class="dt-wheel-panel">
+      <div class="dt-wheel-title">时间</div>
+      <div class="dt-wheels">
+        <div class="dt-wheel-col"><div class="dt-wheel" id="dtWheelHour"></div><span>时</span></div>
+        <div class="dt-wheel-col"><div class="dt-wheel" id="dtWheelMinute"></div><span>分</span></div>
+        <div class="dt-wheel-col"><div class="dt-wheel" id="dtWheelSecond"></div><span>秒</span></div>
+      </div>
     </div>
-    <div class="dt-time-hint">点击可直接输入，长按可快速滑动选择</div>
     <div class="dt-picked-preview">已选：<b id="dtPreview"></b></div>
     <div class="modal-actions">
       <button class="secondary-btn" type="button" data-close="dtPickerModal">取消</button>
       <button class="primary-btn" type="button" id="dtConfirmBtn">确定</button>
-    </div>
-  </div>
-  <div class="dt-quick-mask" id="dtQuickMask">
-    <div class="dt-quick-sheet">
-      <div class="dt-quick-head"><b>快速选择时间</b><button class="icon-btn" type="button" id="dtQuickClose" aria-label="关闭">×</button></div>
-      <div class="dt-wheels">
-        <div class="dt-wheel-col"><div class="dt-wheel" id="dtWheelHour" data-max="23"></div><span>时</span></div>
-        <div class="dt-wheel-col"><div class="dt-wheel" id="dtWheelMinute" data-max="59"></div><span>分</span></div>
-        <div class="dt-wheel-col"><div class="dt-wheel" id="dtWheelSecond" data-max="59"></div><span>秒</span></div>
-      </div>
-      <div class="dt-quick-hint">上下滑动滚轮快速选择</div>
-      <div class="modal-actions">
-        <button class="secondary-btn" type="button" id="dtQuickCancel">取消</button>
-        <button class="primary-btn" type="button" id="dtQuickConfirm">确定</button>
-      </div>
     </div>
   </div>
 </div>
@@ -341,6 +336,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="app.js?v=__APP_VERSION__-20261229b"></script>
+<script src="app.js?v=__APP_VERSION__-20261229h"></script>
 </body>
 </html>

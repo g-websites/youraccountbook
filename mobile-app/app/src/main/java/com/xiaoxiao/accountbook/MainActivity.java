@@ -19,6 +19,7 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.util.Base64;
+import android.view.ActionMode;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
@@ -115,7 +116,17 @@ public class MainActivity extends Activity {
         getWindow().setNavigationBarColor(Color.rgb(255, 255, 255));
         getWindow().getDecorView().setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
 
-        webView = new WebView(this);
+        webView = new WebView(this) {
+            @Override
+            public ActionMode startActionMode(ActionMode.Callback callback) {
+                return null;
+            }
+
+            @Override
+            public ActionMode startActionMode(ActionMode.Callback callback, int type) {
+                return null;
+            }
+        };
         webView.setLayoutParams(new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         webView.setBackgroundColor(Color.rgb(246, 245, 240));
         WebSettings s = webView.getSettings();

@@ -4,6 +4,9 @@
   --gold:#b9965f; --gold2:#f3efdf; --white:#ffffff;
 }
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body,body *{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+input,textarea{-webkit-user-select:text;user-select:text;-webkit-touch-callout:default}
+input[readonly],textarea[readonly]{-webkit-user-select:none;user-select:none}
 html,body{margin:0;padding:0;height:100%;background:var(--cream);color:var(--ink);
   font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;font-size:14px}
 button,input,select{font-family:inherit;font-size:14px}
@@ -173,7 +176,8 @@ select,input{outline:0}
 .modal-form label{display:block;margin-top:12px;font-size:11px;color:var(--muted)}
 .modal-form input,.modal-form select{margin-top:6px;height:46px;font-size:15px}
 .modal-form .two-col{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.dt-picker-sheet{max-height:92vh;padding-bottom:18px}
+.dt-picker-sheet{max-height:92vh;padding-bottom:14px}
+.dt-picker-sheet .modal-actions{margin-top:12px}
 .dt-calendar{margin-top:6px;background:#fafbf9;border:1px solid var(--line);border-radius:14px;padding:10px 10px 8px}
 .dt-cal-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
 .dt-cal-head b{font-size:15px;color:var(--ink)}
@@ -183,21 +187,8 @@ select,input{outline:0}
 .dt-days button{width:36px;height:36px;margin:2px auto;border:0;border-radius:50%;background:transparent;color:var(--ink);font-size:13px;padding:0}
 .dt-days button.today{color:var(--green);font-weight:700}
 .dt-days button.sel{background:var(--green);color:#fff;font-weight:700}
-.dt-time-row{display:flex;align-items:center;gap:8px;margin-top:12px}
-.dt-time-row .dt-time-label{font-size:11px;color:var(--muted);flex-shrink:0;margin-right:2px}
-.dt-time-field{position:relative;flex:1;min-width:0;display:flex;align-items:center;height:42px;border:1px solid var(--line);border-radius:10px;background:#fff;padding:0 8px 0 4px}
-.dt-time-field+.dt-time-field{margin-left:8px}
-.dt-time-field:focus-within{border-color:var(--green);box-shadow:0 0 0 2px rgba(71,107,88,.12)}
-.dt-time-field input{position:relative;z-index:1;flex:1;width:100%;min-width:0;height:38px;border:0;border-radius:0;padding:0;margin:0;text-align:center;font-size:17px;font-weight:600;color:var(--ink);background:transparent;outline:0;font-variant-numeric:tabular-nums}
-.dt-time-unit{position:relative;z-index:1;font-size:11px;color:var(--muted);flex-shrink:0;padding-right:2px}
-.dt-touch-layer{position:absolute;top:0;right:0;bottom:0;left:0;width:100%;height:100%;z-index:2;border-radius:10px;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
-.dt-time-field.editing .dt-touch-layer{display:none}
-.dt-time-hint{margin-top:6px;text-align:center;font-size:10px;color:#9aa49e}
-.dt-quick-mask{display:none;position:fixed;top:0;right:0;bottom:0;left:0;z-index:30;background:rgba(31,43,37,.36);align-items:flex-end;justify-content:center}
-.dt-quick-mask.open{display:flex}
-.dt-quick-sheet{width:100%;background:#fff;border-radius:18px 18px 0 0;padding:16px 18px calc(18px + env(safe-area-inset-bottom,0px));animation:slideUp .18s ease}
-.dt-quick-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px}
-.dt-quick-head b{font-size:16px}
+.dt-wheel-panel{margin-top:8px;padding:6px 8px 4px;border:1px solid var(--line);border-radius:14px;background:#fafbf9}
+.dt-wheel-title{margin:2px 2px 0;font-size:11px;color:var(--muted)}
 .dt-wheels{position:relative;display:grid;grid-template-columns:repeat(3,1fr);gap:10px;padding:6px 0 0;isolation:isolate}
 .dt-wheels::before{content:'';position:absolute;left:0;right:0;top:54px;height:48px;border-radius:10px;background:var(--green2);z-index:0;pointer-events:none}
 .dt-wheel-col{position:relative;z-index:1;text-align:center}
@@ -206,8 +197,7 @@ select,input{outline:0}
 .dt-wheel::-webkit-scrollbar{display:none}
 .dt-wheel-item{height:48px;line-height:48px;scroll-snap-align:center;font-size:15px;color:#9aa49e;font-variant-numeric:tabular-nums;user-select:none;-webkit-user-select:none}
 .dt-wheel-item.sel{color:var(--green);font-weight:700;font-size:18px}
-.dt-quick-hint{margin-top:4px;text-align:center;font-size:10px;color:#9aa49e}
-.dt-picked-preview{margin-top:10px;text-align:center;font-size:12px;color:var(--muted)}
+.dt-picked-preview{margin-top:8px;text-align:center;font-size:12px;color:var(--muted)}
 .dt-picked-preview b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums}
 .modal-form input#txDateTime{cursor:pointer}
 .modal-actions{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;align-items:stretch;grid-gap:5px;gap:5px;margin-top:20px}
@@ -229,15 +219,14 @@ select,input{outline:0}
 .toast.show{opacity:1;transform:translate(-50%,0)}
 select,input{-webkit-appearance:none;appearance:none}
 select{background-image:linear-gradient(45deg,transparent 50%,#8c968f 50%),linear-gradient(135deg,#8c968f 50%,transparent 50%);background-position:calc(100% - 16px) 19px,calc(100% - 11px) 19px;background-size:5px 5px,5px 5px;background-repeat:no-repeat;padding-right:26px}
-.combo-box{position:relative;margin-top:6px}
-.combo-box input{margin-top:0;padding-right:36px}
-.combo-arrow{position:absolute;right:1px;top:1px;width:36px;height:44px;border:0;background:transparent;color:#87918b;font-size:12px;cursor:pointer;padding:0}
-.combo-list{display:none;position:absolute;left:0;top:100%;margin-top:4px;min-width:220px;width:100%;z-index:60;background:#fff;border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.14);max-height:170px;overflow-y:auto}
-.combo-list.open{display:block}
-.combo-option{display:block;width:100%;height:40px;line-height:40px;padding:0 12px;border:0;background:#fff;color:var(--ink);font-size:14px;text-align:left;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.combo-option:active{background:#eef4ef;color:var(--green)}
-.combo-empty{display:block;padding:10px 12px;color:var(--muted);font-size:12px;line-height:1.5}
 .modal-form select,.form-grid select{background-color:#fff}
+.modal-backdrop.category-picker{z-index:26}
+.category-picker-sheet{max-height:70vh}
+.category-picker-list{margin-top:6px;border:1px solid var(--line);border-radius:10px;background:#fafbf9;max-height:45vh;overflow-y:auto;-webkit-overflow-scrolling:touch}
+.category-picker-item{display:block;width:100%;height:46px;line-height:46px;padding:0 14px;border:0;border-bottom:1px solid #edf1ed;background:transparent;color:var(--ink);font-size:14px;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.category-picker-item:last-child{border-bottom:0}
+.category-picker-item:active{background:#eef4ef;color:var(--green)}
+.category-picker-empty{padding:18px 14px;text-align:center;color:var(--muted);font-size:12px;line-height:1.6}
 /* 资产台账内嵌资产流水视图 */
 .back-btn{border:1px solid var(--line);background:#fff;color:var(--green);border-radius:6px;height:36px;padding:0 12px;font-size:13px;font-weight:600;margin-bottom:12px}
 .back-btn:active{background:#f2f5f2}
@@ -356,7 +345,6 @@ select{background-image:linear-gradient(45deg,transparent 50%,#8c968f 50%),linea
 .tx-detail-row>span{color:var(--muted);flex:none}
 .tx-detail-row>div{text-align:right;color:var(--ink);word-break:break-word}
 #txForm.detail-mode input:disabled,#txForm.detail-mode select:disabled{background:#f6f8f6;color:#3c4a42;opacity:1;-webkit-text-fill-color:#3c4a42}
-#txForm.detail-mode .combo-arrow{display:none}
 #txForm.detail-mode input#txDateTime{cursor:default}
 .tx-attach-view-list{margin-top:6px;display:flex;flex-direction:column;gap:7px;max-height:55vh;overflow-y:auto}
 .tx-attach-view-tip{font-size:11px;color:var(--muted);margin-bottom:2px}

@@ -46,28 +46,12 @@ function splitDateTimeLocal(v) {
   const p = s.split(/\s+/);
   return { date: (p[0] || '').slice(0, 10), time: normalizeTimeValue(p[1] || '') };
 }
-function clampDtPart(value, max) {
-  const digits = String(value == null ? '' : value).replace(/\D/g, '').slice(0, 2);
-  return { num: Math.max(0, Math.min(max, digits === '' ? 0 : Number(digits))), digits };
-}
-const DT_TIME_FIELDS = [['#dtHour', 23, 'hour'], ['#dtMinute', 59, 'minute'], ['#dtSecond', 59, 'second']];
 const DT_WHEEL_ITEM_H = 48;
-function syncDtTimeInputsToState() {
-  const st = dtPickerState;
-  if (!st) return;
-  DT_TIME_FIELDS.forEach(([sel, max, key]) => {
-    const el = $(sel);
-    const n = clampDtPart(el.value, max).num;
-    st[key] = n;
-    el.value = pad2(n);
-  });
-  $('#dtPreview').textContent = formatPickerDateTime();
-}
 function formatPickerDateTime() {
   const st = dtPickerState;
   return `${st.year}-${pad2(st.month + 1)}-${pad2(st.day)} ${pad2(st.hour)}:${pad2(st.minute)}:${pad2(st.second)}`;
 }
-function renderDtPicker() {
+function renderDtPicker(syncWheels) {
   const st = dtPickerState;
   if (!st) return;
   $('#dtMonthLabel').textContent = `${st.year}年${st.month + 1}月`;
@@ -82,10 +66,8 @@ function renderDtPicker() {
     html += `<button type="button" data-dt-day="${day}"${cls ? ` class="${cls}"` : ''}>${day}</button>`;
   }
   $('#dtDays').innerHTML = html;
-  $('#dtHour').value = pad2(st.hour);
-  $('#dtMinute').value = pad2(st.minute);
-  $('#dtSecond').value = pad2(st.second);
-  $('#dtPreview').textContent = formatPickerDateTime();
+  updateDtPreview();
+  if (syncWheels !== false) applyDtWheelPositions();
 }
 function openDateTimePicker() {
   const cur = splitDateTimeLocal($('#txDateTime').value);
@@ -102,8 +84,9 @@ function openDateTimePicker() {
   }
   const maxDay = new Date(y, m + 1, 0).getDate();
   dtPickerState = { year: y, month: m, day: Math.min(d, maxDay), hour: h, minute: mi, second: s };
-  renderDtPicker();
+  renderDtPicker(false);
   openModal('dtPickerModal');
+  requestAnimationFrame(() => { applyDtWheelPositions(); requestAnimationFrame(applyDtWheelPositions); });
 }
 function shiftDtMonth(delta) {
   const st = dtPickerState;
@@ -112,7 +95,7 @@ function shiftDtMonth(delta) {
   if (st.month < 0) { st.month = 11; st.year -= 1; }
   if (st.month > 11) { st.month = 0; st.year += 1; }
   st.day = Math.min(st.day, new Date(st.year, st.month + 1, 0).getDate());
-  renderDtPicker();
+  renderDtPicker(false);
 }
 $('#txDateTime').addEventListener('click', openDateTimePicker);
 $('#dtPrevMonth').onclick = () => shiftDtMonth(-1);
@@ -121,125 +104,63 @@ $('#dtDays').addEventListener('click', e => {
   const btn = e.target.closest('[data-dt-day]');
   if (!btn || !dtPickerState) return;
   dtPickerState.day = Number(btn.dataset.dtDay);
-  renderDtPicker();
-});
-DT_TIME_FIELDS.forEach(([sel, max, key]) => {
-  const el = $(sel);
-  el.addEventListener('focus', () => { try { el.select(); } catch (_) {} });
-  el.addEventListener('input', () => {
-    el.value = el.value.replace(/\D/g, '').slice(0, 2);
-    if (!dtPickerState) return;
-    dtPickerState[key] = clampDtPart(el.value, max).num;
-    $('#dtPreview').textContent = formatPickerDateTime();
-  });
-  el.addEventListener('blur', () => {
-    if (!dtPickerState) return;
-    const n = clampDtPart(el.value, max).num;
-    dtPickerState[key] = n;
-    el.value = pad2(n);
-    $('#dtPreview').textContent = formatPickerDateTime();
-  });
+  renderDtPicker(false);
 });
 $('#dtConfirmBtn').onclick = () => {
   if (!dtPickerState) return;
-  syncDtTimeInputsToState();
+  dtWheelFields.forEach(def => { dtPickerState[def.key] = getDtWheelIndex(def); });
   $('#txDateTime').value = formatPickerDateTime();
   closeModal('dtPickerModal');
 };
 
-// 长按时分秒输入框：弹出紧凑滚轮快速选择，避免原生长下拉列表
+// 月视图日历下方的时分秒滚轮（直接滑动选择，不触发键盘）
 const dtWheelFields = [
-  { wheel: $('#dtWheelHour'), max: 23, key: 'hour', input: '#dtHour' },
-  { wheel: $('#dtWheelMinute'), max: 59, key: 'minute', input: '#dtMinute' },
-  { wheel: $('#dtWheelSecond'), max: 59, key: 'second', input: '#dtSecond' }
+  { wheel: $('#dtWheelHour'), max: 23, key: 'hour' },
+  { wheel: $('#dtWheelMinute'), max: 59, key: 'minute' },
+  { wheel: $('#dtWheelSecond'), max: 59, key: 'second' }
 ];
-let dtQuickOpenedAt = 0;
+function getDtWheelIndex(def) {
+  if (!def.wheel) return 0;
+  return Math.max(0, Math.min(def.max, Math.round(def.wheel.scrollTop / DT_WHEEL_ITEM_H)));
+}
 function setDtWheel(def, val, smooth) {
+  if (!def.wheel) return;
   const idx = Math.max(0, Math.min(def.max, Number(val) || 0));
   [...def.wheel.children].forEach((it, i) => it.classList.toggle('sel', i === idx));
   const top = idx * DT_WHEEL_ITEM_H;
   if (smooth && def.wheel.scrollTo) def.wheel.scrollTo({ top, behavior: 'smooth' });
   else def.wheel.scrollTop = top;
 }
+function updateDtPreview() {
+  const el = $('#dtPreview');
+  if (el && dtPickerState) el.textContent = formatPickerDateTime();
+}
+function syncDtWheelSelection(def) {
+  if (!def.wheel || !dtPickerState) return;
+  const idx = getDtWheelIndex(def);
+  [...def.wheel.children].forEach((it, i) => it.classList.toggle('sel', i === idx));
+  dtPickerState[def.key] = idx;
+  updateDtPreview();
+}
 function initDtWheel(def) {
+  if (!def.wheel) return;
   let html = '';
   for (let i = 0; i <= def.max; i++) html += `<div class="dt-wheel-item" data-val="${i}">${pad2(i)}</div>`;
   def.wheel.innerHTML = html;
-  def.wheel.addEventListener('scroll', () => {
-    clearTimeout(def.wheel._scrollTimer);
-    def.wheel._scrollTimer = setTimeout(() => {
-      const idx = Math.max(0, Math.min(def.max, Math.round(def.wheel.scrollTop / DT_WHEEL_ITEM_H)));
-      [...def.wheel.children].forEach((it, i) => it.classList.toggle('sel', i === idx));
-    }, 80);
-  });
+  def.wheel.addEventListener('scroll', () => syncDtWheelSelection(def), { passive: true });
   def.wheel.addEventListener('click', e => {
-    if (Date.now() - dtQuickOpenedAt < 350) return;
     const item = e.target.closest('.dt-wheel-item');
     if (!item) return;
-    setDtWheel(def, Number(item.dataset.val), true);
+    const idx = Number(item.dataset.val);
+    setDtWheel(def, idx, true);
+    syncDtWheelSelection(def);
   });
 }
 dtWheelFields.forEach(initDtWheel);
-function openDtQuickPanel() {
+function applyDtWheelPositions() {
   if (!dtPickerState) return;
-  syncDtTimeInputsToState();
-  $('#dtQuickMask').classList.add('open');
-  dtQuickOpenedAt = Date.now();
-  const applyWheelPositions = () => dtWheelFields.forEach(def => setDtWheel(def, dtPickerState[def.key], false));
-  applyWheelPositions();
-  requestAnimationFrame(applyWheelPositions);
+  dtWheelFields.forEach(def => setDtWheel(def, dtPickerState[def.key], false));
 }
-function closeDtQuickPanel() {
-  const mask = $('#dtQuickMask');
-  if (mask) mask.classList.remove('open');
-}
-function confirmDtQuickPanel() {
-  if (!dtPickerState) return;
-  dtWheelFields.forEach(def => {
-    const idx = Math.max(0, Math.min(def.max, Math.round(def.wheel.scrollTop / DT_WHEEL_ITEM_H)));
-    dtPickerState[def.key] = idx;
-    const el = $(def.input);
-    if (el) el.value = pad2(idx);
-  });
-  $('#dtPreview').textContent = formatPickerDateTime();
-  closeDtQuickPanel();
-}
-$('#dtQuickMask').addEventListener('click', e => { if (e.target === e.currentTarget) closeDtQuickPanel(); });
-$('#dtQuickClose').onclick = closeDtQuickPanel;
-$('#dtQuickCancel').onclick = closeDtQuickPanel;
-$('#dtQuickConfirm').onclick = confirmDtQuickPanel;
-
-function bindDtFieldPress(sel) {
-  const input = $(sel);
-  if (!input) return;
-  const field = input.closest('.dt-time-field');
-  const layer = field ? field.querySelector('.dt-touch-layer') : null;
-  if (!layer) return;
-  let timer = null, x = 0, y = 0;
-  const cancel = () => { clearTimeout(timer); timer = null; };
-  layer.addEventListener('pointerdown', e => {
-    if (e.button && e.button !== 0) return;
-    x = e.clientX;
-    y = e.clientY;
-    cancel();
-    timer = setTimeout(() => { timer = null; openDtQuickPanel(); }, 380);
-  });
-  layer.addEventListener('pointermove', e => {
-    if (timer && (Math.abs(e.clientX - x) > 10 || Math.abs(e.clientY - y) > 10)) cancel();
-  });
-  layer.addEventListener('pointerup', () => {
-    if (timer) {
-      cancel();
-      field.classList.add('editing');
-      try { input.focus(); input.select(); } catch (_) {}
-    }
-  });
-  layer.addEventListener('pointercancel', cancel);
-  layer.addEventListener('pointerleave', cancel);
-  layer.addEventListener('contextmenu', e => e.preventDefault());
-  input.addEventListener('blur', () => field.classList.remove('editing'));
-}
-DT_TIME_FIELDS.forEach(([sel]) => bindDtFieldPress(sel));
 function txTimeText(i) {
   const d = String((i && i.date) || '').trim();
   const t = normalizeTimeValue(i && i.time);
@@ -280,6 +201,16 @@ function api(url, options = {}) {
   return call(method, url, body);
 }
 
+// ---------- 禁用长按选中文本（输入框 / 文本域保留正常编辑选择） ----------
+function allowTextSelection(target) {
+  const el = target && target.nodeType === 1 ? target : (target && target.parentElement);
+  if (!el || !el.closest) return false;
+  if (el.closest('#txCategoryInput')) return false;
+  return !!el.closest('input:not([readonly]), textarea:not([readonly]), [contenteditable="true"]');
+}
+document.addEventListener('selectstart', e => { if (!allowTextSelection(e.target)) e.preventDefault(); }, true);
+document.addEventListener('contextmenu', e => { if (!allowTextSelection(e.target)) e.preventDefault(); }, true);
+
 // ---------- 弹窗 ----------
 function openModal(id) { $('#' + id).classList.add('open'); }
 function cleanupTxPendingAttachments() {
@@ -292,23 +223,23 @@ function cleanupTxPendingAttachments() {
 function closeModal(id) {
   $('#' + id).classList.remove('open');
   if (id === 'txModal') {
+    closeModal('txCategoryPickerModal');
     setTxFormReadOnly(false);
     cleanupTxPendingAttachments();
     txAttachments = [];
     txRemovedAttachmentIds = [];
   }
   if (id === 'dtPickerModal') {
-    const qm = $('#dtQuickMask');
-    if (qm) qm.classList.remove('open');
-    DT_TIME_FIELDS.forEach(([sel]) => {
-      const el = $(sel);
-      if (el) { el.readOnly = false; try { el.blur(); } catch (_) {} }
-    });
+    try { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); } catch (_) {}
   }
   if (id === 'attPreviewModal') resetAttachmentPreview();
 }
 $$('[data-close]').forEach(b => b.onclick = () => closeModal(b.dataset.close));
-$$('.modal-backdrop').forEach(bg => bg.addEventListener('click', e => { if (e.target === bg && bg.id !== 'confirmModal') closeModal(bg.id); }));
+$$('.modal-backdrop').forEach(bg => bg.addEventListener('click', e => {
+  if (e.target !== bg || bg.id === 'confirmModal') return;
+  if (bg.id === 'txCategoryPickerModal' && Date.now() - txCategoryPickerOpenedAt < 400) return;
+  closeModal(bg.id);
+}));
 
 let confirmResolver = null;
 function confirmAction(title, message, okText) {
@@ -327,8 +258,7 @@ $('#confirmCancel').onclick = () => closeConfirm(false);
 
 window.__handleBack = function () {
   if ($('#confirmModal').classList.contains('open')) { closeConfirm(false); return true; }
-  if ($('#dtQuickMask') && $('#dtQuickMask').classList.contains('open')) { closeDtQuickPanel(); return true; }
-  for (const id of ['dtPickerModal', 'attPreviewModal', 'txAttachListModal', 'txDetailModal', 'txActionModal', 'kindPickerModal', 'txModal', 'assetModal', 'filterDrawer']) {
+  for (const id of ['dtPickerModal', 'attPreviewModal', 'txAttachListModal', 'txDetailModal', 'txCategoryPickerModal', 'txActionModal', 'kindPickerModal', 'txModal', 'assetModal', 'filterDrawer']) {
     if ($('#' + id).classList.contains('open')) { closeModal(id); return true; }
   }
   if (currentPage === 'assets' && $('#assetFlowView').style.display !== 'none') { showAssetOverview(); loadAssets(); return true; }
@@ -678,61 +608,75 @@ $('#filterResetBtn').onclick = () => {
 };
 $('#searchInput').oninput = () => { clearTimeout(loadLedger._t); loadLedger._t = setTimeout(loadLedger, 250); };
 
-let txCategoryHistory = [];
-function renderTxCategoryCombo(keyword = '') {
-  const listEl = $('#txCategoryList');
+// ---------- 分类输入：点击手填，长按从底部选择历史分类 ----------
+let txCategoryLongPressAt = 0;
+let txCategoryPickerOpenedAt = 0;
+function openTxCategoryPicker() {
+  const listEl = $('#txCategoryPickerList');
   if (!listEl) return;
-  const q = String(keyword || '').trim().toLowerCase();
-  const all = [];
-  txCategoryHistory.filter(i => i && i.kind === txKind && i.category).forEach(i => {
-    const c = String(i.category).trim();
-    if (c && !all.includes(c)) all.push(c);
-  });
-  const items = all.filter(c => !q || c.toLowerCase().includes(q)).slice(0, 30);
+  const items = [];
+  try {
+    const all = api('/api/transactions') || [];
+    all.filter(i => i && i.kind === txKind && i.category).forEach(i => {
+      const c = String(i.category).trim();
+      if (c && !items.includes(c)) items.push(c);
+    });
+  } catch (_) {}
+  const label = txKind === 'income' ? '收入' : '支出';
+  const title = $('#txCategoryPickerTitle');
+  if (title) title.textContent = `选择历史${label}分类`;
   listEl.innerHTML = items.length
-    ? items.map(c => `<button type="button" class="combo-option" data-cat-value="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('')
-    : '<div class="combo-empty">暂无历史分类，直接输入即可</div>';
+    ? items.map(c => `<button type="button" class="category-picker-item" data-cat-value="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('')
+    : '<div class="category-picker-empty">暂无历史分类，关闭后点击输入框手填</div>';
   listEl.querySelectorAll('[data-cat-value]').forEach(btn => {
-    btn.onmousedown = e => e.preventDefault();
     btn.onclick = () => {
-      const input = $('#txForm [name="category"]');
-      input.value = btn.dataset.catValue;
-      hideTxCategoryCombo();
-      input.blur();
+      const input = $('#txCategoryInput');
+      if (input) {
+        input.value = btn.dataset.catValue;
+        try { input.blur(); } catch (_) {}
+      }
+      closeModal('txCategoryPickerModal');
     };
   });
+  txCategoryPickerOpenedAt = Date.now();
+  openModal('txCategoryPickerModal');
 }
-function showTxCategoryCombo() {
-  const listEl = $('#txCategoryList');
-  if (!listEl) return;
-  renderTxCategoryCombo('');
-  listEl.classList.add('open');
-}
-function hideTxCategoryCombo() {
-  const listEl = $('#txCategoryList');
-  if (listEl) listEl.classList.remove('open');
-}
-function populateTxCategoryOptions(selected) {
-  const input = $('#txForm [name="category"]');
-  if (selected !== undefined && selected !== null) input.value = selected;
-  hideTxCategoryCombo();
-}
-(function initTxCategoryCombo() {
-  const input = $('#txForm [name="category"]'), listEl = $('#txCategoryList'), arrow = $('#txCategoryArrow');
-  if (!input || !listEl) return;
-  input.onfocus = () => { if (txDetailMode) return; showTxCategoryCombo(); };
-  input.onclick = () => { if (txDetailMode) return; showTxCategoryCombo(); };
-  input.oninput = () => { if (txDetailMode) return; renderTxCategoryCombo(input.value); listEl.classList.add('open'); };
-  if (arrow) arrow.onclick = e => {
-    e.preventDefault();
-    if (txDetailMode) return;
-    if (listEl.classList.contains('open')) hideTxCategoryCombo();
-    else { showTxCategoryCombo(); input.focus(); }
-  };
-  document.addEventListener('click', e => {
-    if (!e.target.closest('#txCategoryCombo')) hideTxCategoryCombo();
+(function initTxCategoryPicker() {
+  const input = $('#txCategoryInput');
+  if (!input) return;
+  let timer = null, startX = 0, startY = 0, longPressed = false;
+  const cancel = () => { clearTimeout(timer); timer = null; };
+  input.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    startX = e.clientX;
+    startY = e.clientY;
+    longPressed = false;
+    cancel();
+    timer = setTimeout(() => {
+      timer = null;
+      longPressed = true;
+      txCategoryLongPressAt = Date.now();
+      try { input.blur(); } catch (_) {}
+      try { if (navigator.vibrate) navigator.vibrate(18); } catch (_) {}
+      openTxCategoryPicker();
+    }, 480);
   });
+  input.addEventListener('pointermove', e => {
+    if (timer && (Math.abs(e.clientX - startX) > 10 || Math.abs(e.clientY - startY) > 10)) cancel();
+  });
+  input.addEventListener('pointerup', cancel);
+  input.addEventListener('pointercancel', () => { cancel(); longPressed = false; });
+  input.addEventListener('click', e => {
+    if (longPressed || Date.now() < txCategoryLongPressAt + 600) {
+      e.preventDefault();
+      e.stopPropagation();
+      longPressed = false;
+      try { input.blur(); } catch (_) {}
+    }
+  });
+  input.addEventListener('contextmenu', e => e.preventDefault());
 })();
+
 function formatAttachmentSize(size) {
   const n = Number(size || 0);
   if (n < 1024) return n + ' B';
@@ -1071,13 +1015,11 @@ function setTxFormReadOnly(readOnly) {
   if (!form) return;
   form.classList.toggle('detail-mode', txDetailMode);
   form.querySelectorAll('input,select,textarea').forEach(el => { el.disabled = txDetailMode; });
-  const arrow = $('#txCategoryArrow'); if (arrow) arrow.disabled = txDetailMode;
   const actions = $('.tx-attachment-actions'); if (actions) actions.style.display = txDetailMode ? 'none' : '';
   const hint = $('.tx-attachment-hint');
   if (hint) hint.textContent = txDetailMode ? '点击附件可预览，多张图片可左右切换' : '支持拍照或一次选择多个图片、PDF 等文件；单个不超过 20MB，每笔最多 20 个';
   const cancel = $('#txCancelBtn'); if (cancel) cancel.textContent = txDetailMode ? '关闭' : '取消';
   const save = $('#txSaveBtn'); if (save) save.style.display = txDetailMode ? 'none' : '';
-  if (txDetailMode) hideTxCategoryCombo();
 }
 function openTxForm(item, initialKind, detail) {
   refreshChannels();
@@ -1097,11 +1039,10 @@ function openTxForm(item, initialKind, detail) {
   const dtInput = $('#txDateTime');
   if (dtInput) dtInput.value = formatDateTimeValue(txDate, itemTime);
   form.elements.note.value = item ? (item.note || '') : '';
+  form.elements.category.value = item ? (item.category || '') : '';
   txAttachments = Array.isArray(item && item.attachments) ? item.attachments.map(a => ({ ...a })) : [];
   txPendingAttachments = [];
   txRemovedAttachmentIds = [];
-  try { txCategoryHistory = api('/api/transactions') || []; } catch (_) { txCategoryHistory = []; }
-  populateTxCategoryOptions(item ? item.category : '');
   $('#txDeleteBtn').style.display = (!txDetailMode && item) ? 'inline-block' : 'none';
   renderTxAttachments();
   setTxFormReadOnly(txDetailMode);
