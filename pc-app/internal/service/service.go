@@ -66,6 +66,10 @@ type Service struct {
 	Log   *config.Logger
 	Sync  *SyncManager
 
+	// ReadOnly 为 true 时表示当前 Service 是归档账本的只读查看实例。
+	ReadOnly  bool
+	archiveMu sync.Mutex
+
 	aiMu       sync.Mutex
 	httpClient *http.Client
 
@@ -113,6 +117,11 @@ func New(paths config.Paths, logger *config.Logger) (*Service, error) {
 		httpClient: &http.Client{Timeout: 60 * time.Second},
 	}
 	s.Sync = NewSyncManager(s)
+	if err := s.migrateTransactionTimeLedger(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	s.seedSyncBaseline()
 	if s.Cfg.Get().SyncEnabled {
 		port := s.Cfg.Get().SyncPort
 		if port == 0 {
@@ -269,6 +278,18 @@ func randomHex(nBytes int) string {
 		return hex.EncodeToString([]byte(time.Now().Format("20060102150405.000000")))
 	}
 	return hex.EncodeToString(buf)
+}
+
+// newUUID 生成标准 36 位 UUID 字符串（用于本机新建数据的 sync_uuid）。
+func newUUID() string {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+			time.Now().UnixNano()&0xffffffff, time.Now().Unix()&0xffff, len(buf), 0, time.Now().UnixMicro()&0xffffffffffff)
+	}
+	buf[6] = (buf[6] & 0x0f) | 0x40
+	buf[8] = (buf[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", buf[0:4], buf[4:6], buf[6:8], buf[8:10], buf[10:16])
 }
 
 func randomSixDigits() string {

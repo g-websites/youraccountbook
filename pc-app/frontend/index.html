@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>只为你记账</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=20261224-v2042">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261229h">
 </head>
 <body>
 <div class="app-shell">
@@ -19,9 +19,10 @@
       <button class="nav-item" data-page="system"><span class="nav-icon">☰</span>设置</button>
     </nav>
     <div class="sidebar-actions"><button class="sidebar-add" id="quickAdd"><span>＋</span>记一笔</button></div>
-    <div class="sidebar-foot"><span class="status-dot"></span>数据已本地保存<span class="version-tag">v2.1.2</span></div>
+    <div class="sidebar-foot"><span class="status-dot"></span>数据已本地保存<span class="version-tag">v2.2.0</span></div>
   </aside>
   <main>
+    <div class="archive-mode-banner" id="archiveModeBanner" hidden><span>当前正在查看归档账本：</span><b id="archiveModeName"></b><span id="archiveModeHint">（只读，不能修改数据）</span><button type="button" class="ghost-btn" id="archiveModeReturn">关闭窗口</button></div>
     <header class="topbar"><div><p class="eyebrow">PERSONAL LEDGER</p><h1 id="pageTitle">本月概览</h1></div><div class="top-actions"><span id="todayText"></span></div></header>
 
     <section class="page active" id="homePage">
@@ -55,7 +56,7 @@
         <button class="primary-btn" id="addBtn">＋ 记一笔</button>
         <div class="ledger-month-row" id="ledgerMonthRow"></div>
       </div>
-      <div class="ledger-panel"><div class="ledger-head"><span>日期</span><span>分类</span><span>渠道</span><span>备注</span><span>金额</span><span>操作</span></div><div id="ledgerList"></div></div>
+      <div class="ledger-panel"><div class="ledger-head"><span>记账时间</span><span>分类</span><span>渠道</span><span>备注</span><span>金额</span><span>操作</span></div><div id="ledgerList"></div></div>
     </section>
 
     <section class="page" id="statsPage">
@@ -96,7 +97,18 @@
         <textarea class="license-code" id="licCode" rows="3" spellcheck="false" placeholder="把授权方发来的授权码整段粘贴到这里"></textarea>
         <div class="license-actions"><button class="primary-btn" id="licVerifyBtn" type="button">验证</button></div>
       </article>
-      <article class="panel sync-panel"><div class="panel-head"><div><p class="eyebrow">SYNC</p><h3>移动端同步</h3></div></div><div class="setting-row"><div><b>开启同步通道</b><small>开启后移动端可把账本同步到本机（仅同一局域网）</small></div><label class="switch"><input type="checkbox" id="optSyncEnabled"><span class="slider"></span></label></div><div id="syncDetail" class="sync-detail" style="display:none"><div class="sync-info"><div class="sync-info-item"><span class="sync-label">局域网地址</span><span class="sync-value" id="syncAddr">—</span></div><div class="sync-info-item"><span class="sync-label">配对码</span><span class="sync-code-wrap"><span class="sync-value sync-code" id="syncCode">—</span><button class="eye-btn" id="syncCodeToggle" type="button" title="显示配对码" aria-label="显示或隐藏配对码">👁</button></span></div><div class="sync-info-item"><span class="sync-label">配对码有效期</span><span class="sync-value">5 分钟自动刷新 · 剩余 <span id="syncCodeCountdown">--:--</span></span></div><div class="sync-info-item"><span class="sync-label">新设备默认有效期</span><select id="syncDefaultValidity" class="sync-validity-select"><option value="1">1 天</option><option value="3">3 天</option><option value="7">7 天</option><option value="15">15 天</option><option value="30">30 天</option></select></div></div><div class="sync-tip">在手机端「设置 → 连接 PC 端」输入以上地址与配对码完成连接；配对码每 5 分钟自动刷新，有新设备配对成功后会立即刷新。</div><div class="sync-devices"><div class="sync-devices-title">已配对设备</div><div id="syncDevices"></div></div></div></article>
+      <article class="panel sync-panel"><div class="panel-head"><div><p class="eyebrow">SYNC</p><h3>移动端同步</h3></div></div><div class="setting-row"><div><b>开启同步通道</b><small>开启后移动端可把账本同步到本机（仅同一局域网）</small></div><label class="switch"><input type="checkbox" id="optSyncEnabled"><span class="slider"></span></label></div><div id="syncDetail" class="sync-detail" style="display:none"><div class="sync-info"><div class="sync-info-item"><span class="sync-label">局域网地址</span><span class="sync-value" id="syncAddr">—</span></div><div class="sync-info-item"><span class="sync-label">配对码</span><span class="sync-code-wrap"><span class="sync-value sync-code" id="syncCode">—</span><button class="eye-btn" id="syncCodeToggle" type="button" title="显示配对码" aria-label="显示或隐藏配对码">👁</button></span></div><div class="sync-info-item"><span class="sync-label">配对码有效期</span><span class="sync-value">5 分钟自动刷新 · 剩余 <span id="syncCodeCountdown">--:--</span></span></div><div class="sync-info-item"><span class="sync-label">新设备默认有效期</span><select id="syncDefaultValidity" class="sync-validity-select"><option value="1">1 天</option><option value="3">3 天</option><option value="7">7 天</option><option value="15">15 天</option><option value="30">30 天</option></select></div></div><div class="sync-tip">在手机端「设置 → 连接 PC 端」输入以上地址与配对码完成连接；配对码每 5 分钟自动刷新，有新设备配对成功后会立即刷新。</div><div class="sync-devices"><div class="sync-devices-title">已配对设备</div><div id="syncDevices"></div></div></div><div id="syncConflicts" class="sync-conflicts" style="display:none"></div></article>
+      <article class="panel archive-panel">
+        <div class="panel-head"><div><p class="eyebrow">ARCHIVE</p><h3>账本归档</h3></div></div>
+        <p class="archive-hint">请先确认手机端已完成同步并与 PC 端数据一致。点击「立即归档」只会把当前数据库复制为 <code>account-from-开始时间-to-结束时间.db</code> 保存到归档目录，当前账本不会变化。请先点击「查看」在新窗口验证归档版本，确认无误后手动点击「立即初始化」；初始化后才会清空当前全部明细和资产流水，资产台账余额保持不变，并为每个资产写入一条「初始余额」流水，且初始化后不能回滚。手机端点击「从 PC 端初始化」后会与 PC 当前状态保持一致。</p>
+        <div class="archive-actions"><button class="primary-btn" id="archiveBtn" type="button">立即归档</button><button class="secondary-btn" id="openArchiveBtn" type="button">打开归档账本</button></div>
+        <div class="archive-pending" id="archivePending" hidden>
+          <div class="archive-pending-info"><span>待初始化归档版本：<b id="archivePendingName"></b></span><small>请先查看归档版本，确认无误后点击「立即初始化」</small></div>
+          <div class="archive-pending-actions"><button class="secondary-btn" id="viewPendingArchiveBtn" type="button">查看归档版本</button><button class="primary-btn" id="initArchiveBtn" type="button">立即初始化</button></div>
+        </div>
+        <div class="archive-list-head">已归档账本</div>
+        <div class="archive-list" id="archiveList"></div>
+      </article>
       <article class="panel desktop-settings-panel"><div class="panel-head"><div><p class="eyebrow">DESKTOP</p><h3>桌面行为</h3></div></div><div class="setting-row"><div><b>开机自动启动</b><small>随 Windows 登录自动运行，无需管理员权限</small></div><label class="switch"><input type="checkbox" id="optAutostart"><span class="slider"></span></label></div><div class="setting-actions"><button class="primary-btn" id="saveSystemConfig" type="button">保存桌面设置</button></div></article>
       <article class="panel restore-panel"><div class="panel-head"><div><p class="eyebrow">DATA</p><h3>数据恢复</h3></div></div><p class="restore-hint">从外部备份文件（.db）恢复数据，会覆盖当前所有记录；当前库会先自动备份为 account.db.bak.* 以防意外。</p><div class="restore-row"><input type="file" id="restoreFile" accept=".db,.sqlite,.sqlite3"><button class="primary-btn" id="restoreBtn" type="button">立即恢复</button></div></article>
     </section>
@@ -134,20 +146,31 @@
   <div class="type-switch type-switch-three"><button type="button" class="active" data-kind="expense">支出</button><button type="button" data-kind="income">收入</button><button type="button" data-kind="transfer">转账</button></div>
   <div class="form-grid">
     <label>金额<div class="amount-input"><span>¥</span><input name="amount" type="number" min="0.01" step="0.01" placeholder="0.00" required></div></label>
-    <label>日期<input name="date" type="date" required></label>
+    <label>记账时间<input name="datetime" type="datetime-local" step="1" required></label>
     <label data-flow="normal">分类<div class="combo-box" id="pcCategoryCombo"><input name="category" maxlength="30" placeholder="手动输入或选择分类" autocomplete="off"><button type="button" class="combo-arrow" id="pcCategoryArrow" tabindex="-1">▾</button><div class="combo-list" id="pcCategoryList"></div></div></label>
     <label data-flow="normal">渠道<select name="channel"></select></label>
     <label data-flow="flow">转出账户<select name="source_asset"></select></label>
     <label data-flow="flow">转入账户<select name="target_asset"></select></label>
     <label data-flow="flow">手续费<div class="amount-input"><span>¥</span><input name="fee" type="number" min="0" step="0.01" placeholder="0.00"></div></label>
     <label class="full">备注<input name="note" maxlength="300" placeholder="添加备注（可选）"></label>
+    <div class="form-attachments full" id="txAttachmentsSection" data-flow="normal">
+      <div class="attachments-head"><span>附件（收据 / 发票）</span><button type="button" class="secondary-btn attachment-pick-btn" id="pickAttachmentBtn">＋ 添加附件</button></div>
+      <div class="attachments-hint">支持图片、PDF 等文件，可一次选择多个；单个不超过 20MB，每笔最多 20 个</div>
+      <div class="attachment-list" id="txAttachmentList"></div>
+    </div>
   </div>
-  <div class="modal-actions"><button type="button" class="secondary-btn" data-close="formModal">取消</button><button type="submit" class="primary-btn">保存记录</button></div>
+  <div class="modal-actions"><button type="button" class="secondary-btn" data-close="formModal" id="formCancelBtn">取消</button><button type="submit" class="primary-btn" id="formSaveBtn">保存记录</button></div>
 </form></div></div>
 
 <div class="modal-backdrop" id="aiModal" aria-hidden="true"><div class="modal ai-modal"><div class="modal-head"><div><p class="eyebrow">AI ACCOUNTING</p><h2>AI记账</h2></div><div style="display:flex;gap:8px;align-items:center"><button class="secondary-btn" id="aiClear" type="button" style="height:32px;padding:0 12px">清空对话</button><button class="icon-btn" data-close="aiModal">×</button></div></div><div class="ai-chat" id="aiChat"></div><div class="ai-input-row"><textarea id="aiInput" maxlength="2000" placeholder="请告诉我这笔收支，例如：今天中午12点半买了水果花了12元，用支付宝支付。"></textarea><button class="primary-btn" id="aiSend" type="button">发送</button></div></div></div>
 
+<div class="modal-backdrop" id="txDetailModal" aria-hidden="true"><div class="modal"><div class="modal-head"><div><p class="eyebrow">TRANSACTION DETAIL</p><h2>明细详情</h2></div><button class="icon-btn" data-close="txDetailModal">×</button></div><div class="detail-list" id="txDetailBody"></div><div class="modal-actions"><button type="button" class="primary-btn" data-close="txDetailModal">关闭</button></div></div></div>
+
+<div class="modal-backdrop" id="txAttachmentsModal" aria-hidden="true"><div class="modal"><div class="modal-head"><div><p class="eyebrow">ATTACHMENTS</p><h2>明细附件</h2></div><button class="icon-btn" data-close="txAttachmentsModal">×</button></div><div class="attachment-view-list" id="txAttachmentsBody"></div><div class="modal-actions"><button type="button" class="primary-btn" data-close="txAttachmentsModal">关闭</button></div></div></div>
+
+<div class="context-menu" id="ledgerContextMenu" role="menu" hidden><button type="button" data-context-action="detail" role="menuitem">详情</button></div>
+
 <div class="modal-backdrop confirm-backdrop" id="confirmModal" aria-hidden="true"><div class="confirm-modal"><div class="confirm-icon" id="confirmIcon">!</div><h3 id="confirmTitle">确认操作</h3><p id="confirmText">此操作无法撤销，请确认。</p><div class="modal-actions"><button class="secondary-btn" id="confirmCancel">再想想</button><button class="danger-btn" id="confirmOk">确认</button></div></div></div>
 <div class="toast" id="toast"></div>
-<script type="module" src="/static/js/app.js?v=2.1.2"></script>
+<script type="module" src="/static/js/app.js?v=20261229h"></script>
 </body></html>

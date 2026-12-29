@@ -56,9 +56,19 @@ func ResolvePaths() Paths {
 	return p
 }
 
+// AttachmentsDir 返回明细账本附件文件的落盘目录。
+func (p Paths) AttachmentsDir() string {
+	return filepath.Join(p.DataSubdir, "attachments")
+}
+
+// ArchivesDir 返回归档数据库文件的落盘目录。
+func (p Paths) ArchivesDir() string {
+	return filepath.Join(p.DataSubdir, "archives")
+}
+
 // EnsureDirs 创建运行时目录。
 func (p Paths) EnsureDirs() error {
-	for _, dir := range []string{p.ConfigDir, p.LogsDir, p.DataSubdir} {
+	for _, dir := range []string{p.ConfigDir, p.LogsDir, p.DataSubdir, p.AttachmentsDir(), p.ArchivesDir()} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
@@ -100,12 +110,12 @@ type SystemConfig struct {
 // DefaultSystemConfig 与 1.0 DEFAULT_SYSTEM_CONFIG 一致。
 func DefaultSystemConfig() SystemConfig {
 	return SystemConfig{
-		Window:         Window{},
-		CloseToTray:    true,
-		StartMinimized: false,
-		Autostart:      false,
-		SyncEnabled:    false,
-		SyncPort:       8765,
+		Window:           Window{},
+		CloseToTray:      true,
+		StartMinimized:   false,
+		Autostart:        false,
+		SyncEnabled:      false,
+		SyncPort:         8765,
 		SyncValidityDays: 7,
 	}
 }
@@ -118,13 +128,13 @@ func Load(path string) SystemConfig {
 		return cfg
 	}
 	var raw struct {
-		Window         *Window `json:"window"`
-		CloseToTray    *bool   `json:"close_to_tray"`
-		StartMinimized *bool   `json:"start_minimized"`
-		Autostart      *bool   `json:"autostart"`
-		SyncEnabled    *bool   `json:"sync_enabled"`
-		SyncPort       *any    `json:"sync_port"`
-		SyncValidityDays *any  `json:"sync_validity_days"`
+		Window           *Window `json:"window"`
+		CloseToTray      *bool   `json:"close_to_tray"`
+		StartMinimized   *bool   `json:"start_minimized"`
+		Autostart        *bool   `json:"autostart"`
+		SyncEnabled      *bool   `json:"sync_enabled"`
+		SyncPort         *any    `json:"sync_port"`
+		SyncValidityDays *any    `json:"sync_validity_days"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return cfg

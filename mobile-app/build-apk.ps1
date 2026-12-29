@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Version = "",
     [ValidateSet('debug', 'release')]
     [string]$Channel = 'debug'
@@ -28,8 +28,9 @@ $sdk = "D:\Android\sdk"
 if (-not (Test-Path $sdk)) { $sdk = $env:ANDROID_HOME }
 $bt = Join-Path $sdk "build-tools\34.0.0"
 $androidJar = Join-Path $sdk "platforms\android-34\android.jar"
-$jdk = "D:\newsoft\jdk-21.0.12.1"
-if (-not (Test-Path (Join-Path $jdk "bin\javac.exe"))) { $jdk = $env:JAVA_HOME }
+$jdkCandidates = @("D:\software\java\java17", "D:\newsoft\jdk-21.0.12.1", $env:JAVA_HOME)
+$jdk = $jdkCandidates | Where-Object { $_ -and (Test-Path (Join-Path $_ "bin\javac.exe")) } | Select-Object -First 1
+if (-not $jdk) { throw "缺少 JDK（需要 JDK 17+）" }
 $javac = Join-Path $jdk "bin\javac.exe"
 # JDK 8 编译器生成的字节码与 d8 34.0.0 兼容性最好（android.jar 作为 bootclasspath）
 if (Test-Path "D:\newsoft\java8\bin\javac.exe") { $javac = "D:\newsoft\java8\bin\javac.exe" }
@@ -56,10 +57,27 @@ foreach ($d in @($gen, $classes, $dexDir)) {
     New-Item -ItemType Directory -Force -Path $d | Out-Null
 }
 
-$manifest = Join-Path $root "app\src\main\AndroidManifest.xml"
+$srcManifest = Join-Path $root "app\src\main\AndroidManifest.xml"
 $resDir = Join-Path $root "app\src\main\res"
 $assetsDir = Join-Path $root "app\src\main\assets"
 $srcDir = Join-Path $root "app\src\main\java"
+
+# 调试测试包使用独立包名 / 应用名 / FileProvider authority，可与正式包同时安装且数据隔离
+if ($Channel -eq 'debug') {
+    $testPackage = "com.xiaoxiao.accountbook.test"
+    $manifestText = [System.IO.File]::ReadAllText($srcManifest, [System.Text.Encoding]::UTF8)
+    $manifestText = $manifestText.Replace('package="com.xiaoxiao.accountbook"', "package=`"$testPackage`"")
+    $manifestText = $manifestText.Replace('android:authorities="com.xiaoxiao.accountbook.files"', "android:authorities=`"$testPackage.files`"")
+    $manifestText = $manifestText.Replace('android:label="只为你记账"', 'android:label="只为你记账测试"')
+    if (-not $manifestText.Contains("package=`"$testPackage`"") -or -not $manifestText.Contains("android:authorities=`"$testPackage.files`"")) {
+        throw "生成测试包清单失败：未匹配到包名或 FileProvider authority"
+    }
+    $manifest = Join-Path $build "AndroidManifest-debug.xml"
+    [System.IO.File]::WriteAllText($manifest, $manifestText, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "测试包独立包名：$testPackage（可与正式包同时安装）"
+} else {
+    $manifest = $srcManifest
+}
 
 # 资源暂存：把版本号注入前端页面，保证 App 内「关于」显示的版本与 PC 端一致
 $stageAssets = Join-Path $build "assets-stage"

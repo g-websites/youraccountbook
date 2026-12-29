@@ -1,17 +1,18 @@
 # 只为你记账（youraccountbook）
 
-个人记账软件，包含 **Windows 桌面端**（Go + Wails v2 + SQLite）与 **Android 移动端**（原生 Java + WebView + SQLite），两端支持局域网配对同步。当前正式版本：**2.1.2**。
+个人记账软件，包含 **Windows 桌面端**（Go + Wails v2 + SQLite）与 **Android 移动端**（原生 Java + WebView + SQLite），两端支持局域网配对同步。当前版本：**2.2.0**。
 
 ## 功能特性
 
-- **明细账本**：支出 / 收入 / 转账登记，分类、渠道、备注关键词与年月筛选，记录编辑与删除。
+- **明细账本**：支出 / 收入 / 转账登记，分类、渠道、备注关键词与年月筛选，记录编辑与删除；记账时间精确到时分秒，日期与时间合并为一个时间选择器，补记后按记账时间重新计算之后的资产流水；支持为每笔明细上传多个附件（图片、PDF 等收据 / 发票），Android 端同时支持拍照添加，PC 与 Android 均支持附件预览与多图切换；PC 端明细右键「详情」进入只读详情，Android 端普通点击编辑、长按直接进入只读详情；Android 端附件会随同步接口一并上传到 PC 端保存。
 - **资产台账与流水**：资产账户余额管理、变动自动记流水、手动调整余额；支持账户间转账与信用卡 / 花呗等负债还款（本金不进明细，手续费记支出）。
+- **账本归档（PC 端）**：在两端完全同步一致后，PC 端可将当前账本归档为 `account-from-开始时间-to-结束时间.db` 副本；归档后先在独立只读窗口验证归档版本，确认无误后手动点击「立即初始化」才会清空当前明细与流水、保留资产余额并写入初始余额流水；需要时可再次打开归档账本只读查看，手机端通过「从 PC 端初始化」与 PC 当前状态保持一致。
 - **账户管理**：平台账号、网址、密码、备注登记。
 - **统计报表**：月报 / 年报，支出、收入、结余汇总；「收支渠道统计 / 收支分类统计」两个 Tab 与环形图。
 - **数据与导出**：数据本地 SQLite 存储；明细导出 Excel 工作簿（六个工作表）；支持从 `.db` 备份恢复（恢复前自动备份当前库）。
 - **AI 记账 / AI 助手**：兼容 OpenAI 接口的 AI 记账解析与工具调用（后端接口与配置保留）。
 - **离线软件授权**：Ed25519 授权码 + 本机机器码校验，支持有效期与永久授权；未授权时仅「账户管理」「设置」可用。
-- **移动端同步**：PC 端开启同步后在局域网 `8765` 端口提供同步服务，6 位配对码每 5 分钟自动刷新，支持设备有效期管理与断开连接。
+- **移动端同步**：PC 端开启同步后在局域网 `8765` 端口提供同步服务，6 位配对码每 5 分钟自动刷新，支持设备有效期管理与断开连接；PC 与 Android **各自维护 `sync_records` 同步记录表**——明细新增/修改/删除各记一条同步记录，资产台账手动新增/编辑/删除各记一条同步记录，两端使用同一套算法派生资产余额与资产流水；两端修改不同记录时自动双向合并，只有两端同时修改同一条记录（`entity_type + entity_uuid`）才判定为冲突，不自动覆盖，并在 PC 与 Android 设置页列出冲突摘要，由用户逐条选择「用 PC 覆盖」或「用 Android 覆盖」；附件元数据随明细记录同步、二进制通过同步附件接口上传/下载，转账/还款也通过源操作同步，保证两端余额与流水一致。
 
 ## 仓库结构
 
@@ -36,8 +37,8 @@ youraccountbook/
 
 | 端 | 文件 | 说明 |
 |---|---|---|
-| Windows | `youraccountbook-release-2.1.2.exe` | 绿色便携，数据在 exe 同级 `config/`、`logs/`、`data/` |
-| Android | `youraccountbook-release-2.1.2.apk` | 正式证书签名，支持覆盖升级；Android 8.0+（API 26+） |
+| Windows | `youraccountbook-release-2.2.0.exe` | 绿色便携，数据在 exe 同级 `config/`、`logs/`、`data/` |
+| Android | `youraccountbook-release-2.2.0.apk` | 正式证书签名，支持覆盖升级；Android 8.0+（API 26+） |
 
 PC 端需要 Windows 10+ 与 WebView2 Runtime（Win10/11 通常已自带）。
 
@@ -66,7 +67,7 @@ go test ./...           # 测试
 
 ```powershell
 cd mobile-app
-pwsh -File .\build-apk.ps1                 # 调试包：dist\只为你记账-debug-<版本>.apk
+pwsh -File .\build-apk.ps1                 # 调试包：dist\只为你记账-debug-<版本>.apk（独立包名，可与正式包共存）
 pwsh -File .\build-apk.ps1 -Channel release  # 正式包：dist\只为你记账-release-<版本>.apk
 ```
 
@@ -75,7 +76,7 @@ pwsh -File .\build-apk.ps1 -Channel release  # 正式包：dist\只为你记账-
 ### 版本与发布规范
 
 - 版本号唯一来源为 `pc-app/wails.json` 的 `info.productVersion`，Android 端默认读取同一版本号。
-- 开发迭代仅递增末位数字（如 `2.1.0` → `2.1.1`）；正式版仅在明确发行指令后构建。
+- 开发迭代仅递增末位数字（如 `2.2.0` → `2.2.1`）；正式版仅在明确发行指令后构建。
 - GitHub Release 上传时将产物重命名为 `youraccountbook-release-<版本>.exe` 与 `youraccountbook-release-<版本>.apk`。
 
 ## 文档

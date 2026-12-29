@@ -35,7 +35,7 @@ func validateTransferIn(in models.TransferIn) error {
 
 // applyTransferRepayment 对应 1.0 _apply_transfer_repayment：
 // 本金只更新两边资产流水，不进明细账本；手续费 >0 时按支出单独记一笔。
-func applyTransferRepayment(q querier, in models.TransferIn, kind string) (bool, error) {
+func applyTransferRepayment(q querier, in models.TransferIn, kind, transferUUID, feeTxUUID string) (bool, error) {
 	source, target := in.SourceAsset, in.TargetAsset
 	if source == target {
 		if kind == "transfer" {
@@ -90,9 +90,9 @@ func applyTransferRepayment(q querier, in models.TransferIn, kind string) (bool,
 			note = feeNotePrefix + "；" + in.Note
 		}
 		now := models.NowDB()
-		res, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			"expense", category, source, fee, note, in.Date, now)
+		res, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, time, created_at, sync_uuid, sync_derived)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+			"expense", category, source, fee, note, in.Date, models.NowTimeDB(), now, feeTxUUID)
 		if err != nil {
 			return false, err
 		}
@@ -117,8 +117,16 @@ func (s *Service) runTransferRepayment(in models.TransferIn, kind string) (map[s
 		return nil, err
 	}
 	defer tx.Rollback()
-	feeRecorded, err := applyTransferRepayment(tx, in, kind)
+	transferUUID := newUUID()
+	feeTxUUID := ""
+	if round2(in.Fee) > 0 {
+		feeTxUUID = transferUUID + "-fee"
+	}
+	feeRecorded, err := applyTransferRepayment(tx, in, kind, transferUUID, feeTxUUID)
 	if err != nil {
+		return nil, err
+	}
+	if err := recordTransferLocal(tx, transferUUID, kind, in, feeRecorded, feeTxUUID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

@@ -155,8 +155,9 @@ func (s *Service) CreateAsset(in models.AssetIn) (*models.AssetOut, error) {
 	}
 	now := models.NowDB()
 	initial := round2(in.Balance)
-	res, err := tx.Exec(`INSERT INTO assets (name, kind, balance, note, created_at) VALUES (?, ?, ?, ?, ?)`,
-		name, in.Kind, in.Balance, in.Note, now)
+	assetUUID := newUUID()
+	res, err := tx.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid, sync_opening_balance, sync_manual_delta) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
+		name, in.Kind, in.Balance, in.Note, now, assetUUID, initial)
 	if err != nil {
 		return nil, err
 	}
@@ -168,6 +169,9 @@ func (s *Service) CreateAsset(in models.AssetIn) (*models.AssetOut, error) {
 		(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, name, initial, 0.0, initial, "登记资产初始余额", "asset", id, now); err != nil {
+		return nil, err
+	}
+	if err := recordAssetLocal(tx, assetUUID); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -222,6 +226,9 @@ func (s *Service) UpdateAsset(id int64, in models.AssetIn) (*models.AssetOut, er
 		if _, err := tx.Exec(`UPDATE asset_ledgers SET asset_name = ? WHERE asset_id = ?`, name, id); err != nil {
 			return nil, err
 		}
+		if err := renameTransactionPayloadChannels(tx, oldName, name); err != nil {
+			return nil, err
+		}
 	}
 	if oldBalance != newBalance {
 		if _, err := tx.Exec(`INSERT INTO asset_ledgers
@@ -230,6 +237,13 @@ func (s *Service) UpdateAsset(id int64, in models.AssetIn) (*models.AssetOut, er
 			id, name, round2(newBalance-oldBalance), oldBalance, newBalance, "手动调整余额", "asset", id, models.NowDB()); err != nil {
 			return nil, err
 		}
+		if _, err := tx.Exec(`UPDATE assets SET sync_manual_delta = COALESCE(sync_manual_delta, 0) + ? WHERE id = ?`,
+			round2(newBalance-oldBalance), id); err != nil {
+			return nil, err
+		}
+	}
+	if err := recordAssetLocal(tx, item.SyncUUID); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -245,8 +259,8 @@ func (s *Service) DeleteAsset(id int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	var name string
-	err = tx.QueryRow(`SELECT name FROM assets WHERE id = ?`, id).Scan(&name)
+	var name, assetUUID string
+	err = tx.QueryRow(`SELECT name, COALESCE(sync_uuid, '') FROM assets WHERE id = ?`, id).Scan(&name, &assetUUID)
 	if err == sql.ErrNoRows {
 		return httpErr(404, "资产不存在")
 	}
@@ -265,6 +279,9 @@ func (s *Service) DeleteAsset(id int64) error {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM assets WHERE id = ?`, id); err != nil {
+		return err
+	}
+	if err := recordAssetDeleted(tx, assetUUID); err != nil {
 		return err
 	}
 	return tx.Commit()
