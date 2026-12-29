@@ -1,6 +1,6 @@
 # 只为你记账 · PC 端（pc-app）
 
-用 **Go + Wails v2 + SQLite** 实现的 Windows 桌面端应用，当前版本 **2.2.0**。前端与接口口径由 1.0（Python / FastAPI / pywebview）迁移而来，业务数据结构保持一致，可继续打开旧版 `account.db`。
+用 **Go + Wails v2 + SQLite** 实现的 Windows 桌面端应用，当前版本 **2.2.1**。前端与接口口径由 1.0（Python / FastAPI / pywebview）迁移而来，业务数据结构保持一致，可继续打开旧版 `account.db`。
 
 ## 1. 技术栈与架构
 
@@ -27,7 +27,7 @@ pc-app/
 ├── build.ps1              # 打包脚本（debug / release 通道与版本号管理）
 ├── build/                 # 图标与构建产物 build/bin/只为你记账-<channel>-<version>.exe
 ├── frontend/
-│   ├── index.html         # 主页面（版本标签 v2.2.0，app.js 以 ES Module 加载）
+│   ├── index.html         # 主页面（版本标签 v2.2.1，app.js 以 ES Module 加载）
 │   ├── static/            # CSS / JS / 图标
 │   └── wailsjs/           # wails build 生成的绑定与 runtime
 └── internal/
@@ -101,7 +101,7 @@ wails build             # 生成绑定、嵌入前端并打包（产物 build\bi
 
 # 推荐：使用打包脚本（禁止 wails build -clean，会清空 build\bin 下的运行期数据）
 .\build.ps1             # 开发版本：只为你记账-debug-<版本>.exe
-.\build.ps1 -Bump       # 开发迭代：版本号末位 +1（2.2.0 -> 2.2.1），同步 wails.json 与 index.html 后构建
+.\build.ps1 -Bump       # 开发迭代：版本号末位 +1（2.2.1 -> 2.2.2），同步 wails.json 与 index.html 后构建
 ```
 
 ### 打包版本规范
@@ -111,7 +111,7 @@ wails build             # 生成绑定、嵌入前端并打包（产物 build\bi
 | 开发版本（默认） | `.\build.ps1` / `.\build.ps1 -Bump` | `只为你记账-debug-<版本>.exe` | 开发阶段每次迭代只升级版本号最后一位数字 |
 | 发行版本 | `.\build.ps1 -Channel release`（**仅在明确发行指令后执行**） | `只为你记账-release-<版本>.exe` | 沿用开发验收通过的最后一个版本号，release 不允许 `-Bump` |
 
-版本号唯一来源为 `wails.json` 的 `info.productVersion`，`-Bump` 时脚本会同步更新 `frontend/index.html` 的版本标签和 `app.js?v=` 缓存参数；当前版本为 **2.2.0**，开发验证产物为 `build\bin\只为你记账-debug-2.2.0.exe`，本地发行产物为 `build\bin\只为你记账-release-2.2.0.exe`，GitHub Release 上传时重命名为 `youraccountbook-release-2.2.0.exe`。
+版本号唯一来源为 `wails.json` 的 `info.productVersion`，`-Bump` 时脚本会同步更新 `frontend/index.html` 的版本标签和 `app.js?v=` 缓存参数；当前版本为 **2.2.1**，开发验证产物为 `build\bin\只为你记账-debug-2.2.1.exe`，本地发行产物为 `build\bin\只为你记账-release-2.2.1.exe`，GitHub Release 上传时重命名为 `youraccountbook-release-2.2.1.exe`。
 
 测试覆盖（`internal/api/*_test.go`、`internal/service/*_test.go`、`internal/licensing/core_test.go`）：交易 / 资产 / 配置 / 统计 / 恢复 / 账户 / 计划 / 转账、明细附件上传与清理、导出工作簿结构、同步联调与鉴权、AI 记账与助手 mock 全链路、旧 `sync_log` 迁移、授权码与机器码校验等；测试均使用临时目录隔离，不会触碰真实 `account.db`。
 
@@ -120,7 +120,7 @@ wails build             # 生成绑定、嵌入前端并打包（产物 build\bi
 ```powershell
 # 用隔离目录试运行（不会修改真实数据）
 $env:ACCOUNTBOOK_DATA_DIR = "$env:TEMP\zwnjz-smoke"
-.\build\bin\只为你记账-release-2.2.0.exe
+.\build\bin\只为你记账-release-2.2.1.exe
 ```
 
 ## 6. 移动端同步说明
