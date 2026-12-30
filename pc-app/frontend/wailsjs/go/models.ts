@@ -1,20 +1,5 @@
 export namespace models {
 	
-	export class RestoreResult {
-	    ok: boolean;
-	    backup: string;
-	
-	    static createFrom(source: any = {}) {
-	        return new RestoreResult(source);
-	    }
-	
-	    constructor(source: any = {}) {
-	        if ('string' === typeof source) source = JSON.parse(source);
-	        this.ok = source["ok"];
-	        this.backup = source["backup"];
-	    }
-	}
-
 	export class BillImportResult {
 	    provider: string;
 	    file_name: string;
@@ -45,6 +30,20 @@ export namespace models {
 	        this.invalid_count = source["invalid_count"];
 	        this.created_accounts = source["created_accounts"];
 	        this.existing_accounts = source["existing_accounts"];
+	    }
+	}
+	export class RestoreResult {
+	    ok: boolean;
+	    backup: string;
+	
+	    static createFrom(source: any = {}) {
+	        return new RestoreResult(source);
+	    }
+	
+	    constructor(source: any = {}) {
+	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.ok = source["ok"];
+	        this.backup = source["backup"];
 	    }
 	}
 
