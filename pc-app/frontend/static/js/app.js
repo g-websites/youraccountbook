@@ -1,4 +1,4 @@
-import { Api, AddTransactionAttachments, ExportLedger, ImportAlipayBill, OpenAttachment, PickArchiveDB, PickAttachmentFiles, PickDBFile, RestoreDB } from '/wailsjs/go/main/App.js';
+import { Api, AddTransactionAttachments, ExportLedger, ImportAlipayBill, ImportWechatBill, OpenAttachment, PickArchiveDB, PickAttachmentFiles, PickDBFile, RestoreDB } from '/wailsjs/go/main/App.js';
 import { EventsOn, BrowserOpenURL, Quit } from '/wailsjs/runtime/runtime.js';
 
 let expenseCategories=['购物','餐饮','交通','居住','医疗','教育','通讯','娱乐','其他'];
@@ -12,7 +12,10 @@ let editingAccountId=null;
 let currentKind='expense', editingId=null, confirmResolve=null, period='month', statsDateRange=null;
 let editingAttachments=[], pendingAttachmentPaths=[], removedAttachmentIds=[], formDetailMode=false;
 let archiveState={archive_mode:false,archives:[]};
-const ledgerNow=new Date();let ledgerYear=String(ledgerNow.getFullYear()),ledgerMonth=String(ledgerNow.getMonth()+1).padStart(2,'0'),ledgerInitialized=false;
+let ledgerPage=1,ledgerTotal=0,ledgerTotalPages=0;
+let assetFlowPage=1,assetFlowTotal=0,assetFlowTotalPages=0;
+const PAGE_SIZE=50;
+let ledgerInitialized=false;
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const money=n=>'¥'+Number(n||0).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});
 const localDate=(date=new Date())=>`${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;
@@ -50,7 +53,7 @@ function confirmAction(title,text,ok='确认'){return new Promise(resolve=>{$('#
 $('#confirmCancel').onclick=()=>{confirmResolve?.(false);$('#confirmModal').classList.remove('open')};
 $('#confirmOk').onclick=()=>{confirmResolve?.(true);$('#confirmModal').classList.remove('open')};
 
-function navigate(page){if(!licensePageAllowed(page)&&licenseChecked&&!licenseAuthorized){toast(licenseGateTip());const cur=document.querySelector('.page.active');page=(cur&&cur.id==='accountsPage')?'accounts':'system';location.hash=page}$$('.nav-item').forEach(n=>n.classList.toggle('active',n.dataset.page===page));$$('.page').forEach(p=>p.classList.remove('active'));const pageMap={home:'home',accounts:'accounts',assets:'assets',assetFlows:'assetFlows',ledger:'ledger',stats:'stats',system:'system'};$(`#${pageMap[page]||'home'}Page`).classList.add('active');$('#pageTitle').textContent=page==='home'?'本月概览':page==='accounts'?'账户管理':page==='assets'?'资产台账':page==='assetFlows'?'资产流水':page==='ledger'?'明细账本':page==='stats'?'统计报表':page==='system'?'设置':'统计报表';if(page==='accounts')loadAccounts();if(page==='ledger'){populateLedgerCategories();if(!ledgerInitialized)configureLedgerTime();else loadLedger()}if(page==='stats')loadStats();if(page==='home')loadOverview();if(page==='assets')loadAssets();if(page==='assetFlows')loadAssetFlows();if(page==='system')loadLicenseInfo()}
+function navigate(page){if(!licensePageAllowed(page)&&licenseChecked&&!licenseAuthorized){toast(licenseGateTip());const cur=document.querySelector('.page.active');page=(cur&&cur.id==='accountsPage')?'accounts':'system';location.hash=page}$$('.nav-item').forEach(n=>n.classList.toggle('active',n.dataset.page===page));$$('.page').forEach(p=>p.classList.remove('active'));const pageMap={home:'home',accounts:'accounts',assets:'assets',assetFlows:'assetFlows',ledger:'ledger',stats:'stats',system:'system'};$(`#${pageMap[page]||'home'}Page`).classList.add('active');$('#pageTitle').textContent=page==='home'?'本月概览':page==='accounts'?'账户管理':page==='assets'?'资产台账':page==='assetFlows'?'资产流水':page==='ledger'?'明细账本':page==='stats'?'统计报表':page==='system'?'设置':'统计报表';if(page==='accounts')loadAccounts();if(page==='ledger'){configureLedgerDateRange();initLedgerPage()}if(page==='stats')loadStats();if(page==='home')loadOverview();if(page==='assets')loadAssets();if(page==='assetFlows')loadAssetFlows();if(page==='system')loadLicenseInfo()}
 $$('.nav-item').forEach(n=>n.onclick=()=>{location.hash=n.dataset.page;navigate(n.dataset.page)});$$('[data-go]').forEach(b=>b.onclick=()=>navigate(b.dataset.go));
 window.addEventListener('hashchange',()=>{const page=['home','accounts','assets','assetFlows','ledger','stats','system'].includes(location.hash.slice(1))?location.hash.slice(1):'home';navigate(page)});
 if(location.hash){const initialPage=location.hash.slice(1);if(['home','accounts','assets','assetFlows','ledger','stats','system'].includes(initialPage))navigate(initialPage)}
@@ -178,7 +181,7 @@ $('#transactionForm').onsubmit=async e=>{e.prevent=e.preventDefault();if(formDet
       if($('#assetsPage').classList.contains('active'))loadAssets();
       if($('#assetFlowsPage')?.classList?.contains('active'))loadAssetFlows();
       loadOverview();refreshStatsDateRange().then(()=>{if($('#statsPage').classList.contains('active'))configurePeriodPicker()});
-      if($('#ledgerPage').classList.contains('active'))configureLedgerTime();
+      if($('#ledgerPage').classList.contains('active'))populateLedgerChannelFilter();
       if($('#ledgerPage').classList.contains('active'))loadLedger();
       if($('#statsPage').classList.contains('active'))loadStats();
     }catch(err){toast(err.message)}
@@ -208,7 +211,7 @@ $('#transactionForm').onsubmit=async e=>{e.prevent=e.preventDefault();if(formDet
     if($('#assetsPage').classList.contains('active'))loadAssets();
     loadOverview();
     refreshStatsDateRange().then(()=>{if($('#statsPage').classList.contains('active'))configurePeriodPicker()});
-    if($('#ledgerPage').classList.contains('active'))configureLedgerTime();
+    if($('#ledgerPage').classList.contains('active'))populateLedgerChannelFilter();
     if($('#ledgerPage').classList.contains('active'))await populateLedgerCategories();
     if($('#ledgerPage').classList.contains('active'))loadLedger();
     if($('#statsPage').classList.contains('active'))loadStats();
@@ -221,7 +224,39 @@ function renderRecent(items){$('#recentList').innerHTML=items.map(i=>`<div class
 function renderDonut(data,id,totalLabel,type){const el=$('#'+id);const entries=Object.entries(data||{}),total=entries.reduce((a,b)=>a+b[1],0);if(!total){el.innerHTML='<div style="color:#aaa;font-size:12px">暂无'+(type==='income'?'收入':'支出')+'数据</div>';return}const colors=type==='income'?['#587b68','#b9965f','#d49a78','#8da79a','#c6a7a0']:['#587b68','#b9965f','#d49a78','#8da79a','#c6a7a0','#9a9f8f','#6e8175'];const circumference=439.82;let offset=0;const segments=entries.map((e,i)=>{const pct=e[1]/total,len=pct*circumference,segment=`<circle class="donut-segment" cx="100" cy="100" r="70" fill="none" stroke="${colors[i%colors.length]}" stroke-width="26" stroke-dasharray="${len} ${circumference-len}" stroke-dashoffset="${-offset}" data-category="${e[0]}" data-value="${money(e[1])}" data-percent="${(pct*100).toFixed(1)}%"></circle>`;offset+=len;return segment}).join('');el.innerHTML=`<div class="legend">${entries.map((e,i)=>`<div class="legend-item"><span class="legend-dot" style="background:${colors[i%colors.length]}"></span><span>${e[0]}</span><b>${money(e[1])}</b><small>${(e[1]/total*100).toFixed(1)}%</small></div>`).join('')}</div><div class="svg-donut-wrap"><svg class="svg-donut" viewBox="0 0 200 200" transform="rotate(0)"><g transform="rotate(-90 100 100)">${segments}</g></svg><div class="donut-center"><strong>${money(total)}</strong><small>${totalLabel}</small></div><div class="chart-tooltip"></div></div>`;el.querySelectorAll('.donut-segment').forEach(segment=>{segment.addEventListener('mouseenter',event=>showChartTooltip(el,event.currentTarget));segment.addEventListener('mousemove',event=>moveChartTooltip(el,event));segment.addEventListener('mouseleave',()=>el.querySelector('.chart-tooltip').classList.remove('show'))})}
 function showChartTooltip(el,segment){const tip=el.querySelector('.chart-tooltip');tip.innerHTML=`<b>${segment.dataset.category}</b><span>${segment.dataset.value} · ${segment.dataset.percent}</span>`;tip.classList.add('show')}function moveChartTooltip(el,event){const tip=el.querySelector('.chart-tooltip'),wrap=el.querySelector('.svg-donut-wrap'),rect=wrap.getBoundingClientRect();tip.style.left=(event.clientX-rect.left+10)+'px';tip.style.top=(event.clientY-rect.top-20)+'px'}
 
-async function loadLedger(){const params=new URLSearchParams();const kind=$('#kindFilter').value,cat=$('#categoryFilter').value,keyword=$('#searchInput').value.trim();if(kind!=='all')params.set('kind',kind);if(cat!=='all')params.set('category',cat);if(keyword)params.set('keyword',keyword);if(ledgerYear){params.set('period',ledgerMonth?'month':'year');params.set('date_key',ledgerMonth?ledgerYear+'-'+ledgerMonth:ledgerYear)}const items=await api('/api/transactions?'+params);const archiveView=!!archiveState.archive_mode;$('#ledgerList').innerHTML=items.map(i=>`<div class="ledger-row" data-tx-id="${i.id}"><span class="ledger-time">${escapeHtml(txTimeText(i))}</span><b>${escapeHtml(i.category)}</b><span>${escapeHtml(i.channel)}</span><span style="color:#87918b">${escapeHtml(i.note||'—')}${Array.isArray(i.attachments)&&i.attachments.length?`<span class="attachment-badge" title="附件数量">📎${i.attachments.length}</span>`:''}</span><b class="${i.kind==='expense'?'expense-money':'income-money'}">${i.kind==='expense'?'-':'+'}${Number(i.amount).toFixed(2)}</b><span class="row-actions">${archiveView?`<button class="view" title="查看明细" data-view="${i.id}">详情</button>`:`<button class="edit" title="编辑" data-edit="${i.id}">✎</button><button class="delete" title="删除" data-delete="${i.id}">×</button>`}</span></div>`).join('')||'<div style="padding:50px;text-align:center;color:#aaa;font-size:12px">没有找到记录</div>';bindRows(items)}
+function renderPcPager(el,page,totalPages,total,onChange){
+  if(!el)return;
+  if(!total){el.innerHTML='';return}
+  const pages=Math.max(1,totalPages),cur=Math.min(Math.max(1,page),pages);
+  let start=Math.max(1,cur-2),end=Math.min(pages,cur+2);
+  if(end-start<4){if(start===1)end=Math.min(pages,5);else if(end===pages)start=Math.max(1,pages-4)}
+  let btns='';
+  for(let p=start;p<=end;p++)btns+=`<button type="button" class="pager-btn${p===cur?' active':''}" data-page="${p}">${p}</button>`;
+  el.innerHTML=`<span class="pager-info">共 ${total} 条 · 第 ${cur} / ${pages} 页</span><div class="pager-actions"><button type="button" class="pager-btn nav" data-page="${cur-1}"${cur<=1?' disabled':''}>上一页</button>${btns}<button type="button" class="pager-btn nav" data-page="${cur+1}"${cur>=pages?' disabled':''}>下一页</button></div>`;
+  el.querySelectorAll('button[data-page]').forEach(btn=>btn.onclick=()=>{if(btn.disabled)return;const p=Number(btn.dataset.page);if(p>=1&&p<=pages&&p!==cur)onChange(p)});
+}
+async function loadLedger(page=ledgerPage){
+  ledgerPage=Math.max(1,Number(page)||1);
+  const params=new URLSearchParams();
+  const kind=$('#kindFilter').value,cat=$('#categoryFilter').value,keyword=$('#searchInput').value.trim();
+  if(kind!=='all')params.set('kind',kind);
+  if(cat!=='all')params.set('category',cat);
+  if(keyword)params.set('keyword',keyword);
+  params.set('page',String(ledgerPage));
+  params.set('page_size',String(PAGE_SIZE));
+  const channel=$('#channelFilter')?.value||'all';if(channel!=='all')params.set('channel',channel);
+  const startDate=$('#ledgerStartDate')?.value||'',endDate=$('#ledgerEndDate')?.value||'';
+  if(startDate)params.set('start',startDate);if(endDate)params.set('end',endDate);
+  const data=await api('/api/transactions?'+params);
+  const items=Array.isArray(data)?data:(data.items||[]);
+  ledgerTotal=Array.isArray(data)?items.length:Number(data.total||0);
+  ledgerTotalPages=Array.isArray(data)?1:Number(data.total_pages||0);
+  if(!Array.isArray(data)&&data.page)ledgerPage=Number(data.page)||1;
+  const archiveView=!!archiveState.archive_mode;
+  $('#ledgerList').innerHTML=items.map(i=>`<div class="ledger-row" data-tx-id="${i.id}"><span class="ledger-time">${escapeHtml(txTimeText(i))}</span><b>${escapeHtml(i.category)}</b><span>${escapeHtml(i.channel)}</span><span style="color:#87918b">${escapeHtml(i.note||'—')}${Array.isArray(i.attachments)&&i.attachments.length?`<span class="attachment-badge" title="附件数量">📎${i.attachments.length}</span>`:''}</span><b class="${i.kind==='expense'?'expense-money':'income-money'}">${i.kind==='expense'?'-':'+'}${Number(i.amount).toFixed(2)}</b><span class="row-actions">${archiveView?`<button class="view" title="查看明细" data-view="${i.id}">详情</button>`:`<button class="edit" title="编辑" data-edit="${i.id}">✎</button><button class="delete" title="删除" data-delete="${i.id}">×</button>`}</span></div>`).join('')||'<div style="padding:50px;text-align:center;color:#aaa;font-size:12px">没有找到记录</div>';
+  renderPcPager($('#ledgerPager'),ledgerPage,ledgerTotalPages,ledgerTotal,p=>loadLedger(p));
+  bindRows(items);
+}
 let ledgerContextItem=null;
 function hideLedgerContextMenu(){const menu=$('#ledgerContextMenu');if(menu)menu.hidden=true;ledgerContextItem=null}
 function showLedgerContextMenu(item,x,y){const menu=$('#ledgerContextMenu');if(!menu||!item)return;ledgerContextItem=item;menu.hidden=false;menu.style.left=x+'px';menu.style.top=y+'px';const rect=menu.getBoundingClientRect();const left=Math.max(6,Math.min(x,window.innerWidth-rect.width-6));const top=Math.max(6,Math.min(y,window.innerHeight-rect.height-6));menu.style.left=left+'px';menu.style.top=top+'px'}
@@ -234,13 +269,17 @@ document.addEventListener('contextmenu',e=>{if(!e.target.closest('#ledgerList .l
 window.addEventListener('resize',hideLedgerContextMenu);
 window.addEventListener('scroll',hideLedgerContextMenu,true);
 document.addEventListener('keydown',e=>{if(e.key==='Escape')hideLedgerContextMenu()});
-function bindRows(items){$$('#ledgerList .ledger-row').forEach(row=>{const item=items.find(i=>i.id===Number(row.dataset.txId));row.addEventListener('contextmenu',e=>{e.preventDefault();showLedgerContextMenu(item,e.clientX,e.clientY)})});$$('[data-view]').forEach(b=>b.onclick=()=>openForm(items.find(i=>i.id===Number(b.dataset.view)),true));$$('[data-edit]').forEach(b=>b.onclick=()=>openForm(items.find(i=>i.id===Number(b.dataset.edit))));$$('[data-delete]').forEach(b=>b.onclick=async()=>{const id=Number(b.dataset.delete),item=items.find(i=>i.id===id);const ok=await confirmAction('确认删除','删除后无法恢复，确定删除这笔记录吗？','确认删除');if(!ok)return;await api(`/api/transactions/${id}`,{method:'DELETE'});toast('记录已删除');await refreshAssets();if($('#assetsPage').classList.contains('active'))loadAssets();if($('#ledgerPage').classList.contains('active'))await populateLedgerCategories();loadLedger();loadOverview();refreshStatsDateRange().then(()=>{if($('#statsPage').classList.contains('active'))configurePeriodPicker()});if($('#ledgerPage').classList.contains('active'))configureLedgerTime()})}
-async function configureLedgerTime(){if(!$('#ledgerYearSelect'))return;const range=await api('/api/date-range');const years=new Set([String(ledgerNow.getFullYear()),...(range?.years||[])]);const ordered=[...years].sort((a,b)=>Number(b)-Number(a));$('#ledgerYearSelect').innerHTML=ordered.map(year=>`<option value="${year}">${year}年</option>`).join('');$('#ledgerYearSelect').value=ledgerYear;if(!$('#ledgerYearSelect').value)$('#ledgerYearSelect').value=String(ledgerNow.getFullYear());ledgerYear=$('#ledgerYearSelect').value;if(!ledgerInitialized){ledgerMonth=String(ledgerNow.getMonth()+1).padStart(2,'0')}renderLedgerMonths();ledgerInitialized=true;loadLedger()}
-function renderLedgerMonths(){const row=$('#ledgerMonthRow');row.innerHTML=Array.from({length:12},(_,i)=>{const month=String(i+1).padStart(2,'0');return `<button type="button" class="ledger-month-btn${month===ledgerMonth?' active':''}" data-month="${month}">${i+1}月</button>`}).join('');$$('#ledgerMonthRow .ledger-month-btn').forEach(button=>button.onclick=()=>{if(ledgerMonth===button.dataset.month){ledgerMonth='';$$('#ledgerMonthRow .ledger-month-btn').forEach(item=>item.classList.remove('active'))}else{ledgerMonth=button.dataset.month;$$('#ledgerMonthRow .ledger-month-btn').forEach(item=>item.classList.toggle('active',item===button))}loadLedger()})}
-$('#ledgerYearSelect').onchange=()=>{ledgerYear=$('#ledgerYearSelect').value;ledgerMonth='';$$('#ledgerMonthRow .ledger-month-btn').forEach(item=>item.classList.remove('active'));loadLedger()};
+function bindRows(items){$$('#ledgerList .ledger-row').forEach(row=>{const item=items.find(i=>i.id===Number(row.dataset.txId));row.addEventListener('contextmenu',e=>{e.preventDefault();showLedgerContextMenu(item,e.clientX,e.clientY)})});$$('[data-view]').forEach(b=>b.onclick=()=>openForm(items.find(i=>i.id===Number(b.dataset.view)),true));$$('[data-edit]').forEach(b=>b.onclick=()=>openForm(items.find(i=>i.id===Number(b.dataset.edit))));$$('[data-delete]').forEach(b=>b.onclick=async()=>{const id=Number(b.dataset.delete),item=items.find(i=>i.id===id);const ok=await confirmAction('确认删除','删除后无法恢复，确定删除这笔记录吗？','确认删除');if(!ok)return;await api(`/api/transactions/${id}`,{method:'DELETE'});toast('记录已删除');await refreshAssets();if($('#assetsPage').classList.contains('active'))loadAssets();if($('#ledgerPage').classList.contains('active')){await populateLedgerCategories();populateLedgerChannelFilter();loadLedger()}})}
+function configureLedgerDateRange(){const s=$('#ledgerStartDate'),e=$('#ledgerEndDate');if(!s||!e||ledgerInitialized)return;const now=new Date();s.value=`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}-01`;e.value=localDate(now);ledgerInitialized=true}
+function populateLedgerChannelFilter(){const sel=$('#channelFilter');if(!sel)return;const cur=sel.value;const names=Array.from(new Set([...(Array.isArray(assets)?assets.map(a=>a.name):[]),...(Array.isArray(channels)?channels:[])].filter(Boolean)));sel.innerHTML='<option value="all">全部收支账户</option>'+names.map(name=>`<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('');sel.value=names.includes(cur)?cur:'all'}
+async function initLedgerPage(){configureLedgerDateRange();try{await refreshAssets()}catch(e){}populateLedgerChannelFilter();await populateLedgerCategories();loadLedger()}
 async function populateLedgerCategories(){const sel=$('#categoryFilter');if(!sel)return;const kind=$('#kindFilter').value,cur=sel.value;let items=[];try{items=await api('/api/transactions')||[]}catch(e){items=[]}const cats=[];items.forEach(i=>{const c=String(i?.category||'').trim();if(c&&(kind==='all'||i.kind===kind)&&!cats.includes(c))cats.push(c)});sel.innerHTML='<option value="all">全部分类</option>'+cats.map(name=>`<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join('');sel.value=cats.includes(cur)?cur:'all'}
-$('#kindFilter').onchange=async()=>{await populateLedgerCategories();loadLedger()};
-$('#categoryFilter').onchange=loadLedger;$('#searchInput').oninput=()=>{clearTimeout(window.searchTimer);window.searchTimer=setTimeout(loadLedger,250)};
+$('#kindFilter').onchange=async()=>{await populateLedgerCategories();ledgerPage=1;loadLedger()};
+$('#categoryFilter').onchange=()=>{ledgerPage=1;loadLedger()};
+$('#channelFilter').onchange=()=>{ledgerPage=1;loadLedger()};
+$('#ledgerStartDate').onchange=()=>{const s=$('#ledgerStartDate').value,e=$('#ledgerEndDate').value;if(s&&e&&s>e)$('#ledgerEndDate').value=s;ledgerPage=1;loadLedger()};
+$('#ledgerEndDate').onchange=()=>{const s=$('#ledgerStartDate').value,e=$('#ledgerEndDate').value;if(s&&e&&s>e)$('#ledgerStartDate').value=e;ledgerPage=1;loadLedger()};
+$('#searchInput').oninput=()=>{clearTimeout(window.searchTimer);window.searchTimer=setTimeout(()=>{ledgerPage=1;loadLedger()},250)};
 
 async function saveSystemConfig(){await api('/api/system/config',{method:'PUT',body:JSON.stringify({close_to_tray:false,start_minimized:false,autostart:$('#optAutostart').checked})})}
 $('#saveSystemConfig').onclick=async()=>{try{await saveSystemConfig();toast('桌面设置已保存')}catch(error){toast(error.message)}};
@@ -422,26 +461,42 @@ function showBillImportResult(res){
   if(Array.isArray(res.existing_accounts)&&res.existing_accounts.length)parts.push(`<div><b>并入已有资产账户：</b>${res.existing_accounts.map(escapeHtml).join('、')}</div>`);
   if(Array.isArray(res.created_accounts)&&res.created_accounts.length)parts.push('<div class="bill-import-tip">自动创建的账户余额尚未设置，请前往「资产台账」编辑对应账户并填写当前余额，系统会自动倒推期初余额并生成完整资产流水。</div>');
   box.innerHTML=parts.join('');
-  box.hidden=false;
+  $('#billImportModal').classList.add('open');
+  $('#billImportModal').setAttribute('aria-hidden','false');
 }
-$('#importAlipayBtn').onclick=async()=>{
+async function refreshAfterBillImport(){
+  await refreshAssets();await loadConfig();loadOverview();await refreshStatsDateRange();
+  if($('#assetsPage').classList.contains('active'))loadAssets();
+  if($('#assetFlowsPage').classList.contains('active'))loadAssetFlows();
+  if($('#ledgerPage').classList.contains('active')){populateLedgerChannelFilter();await populateLedgerCategories();loadLedger()}
+  if($('#statsPage').classList.contains('active'))configurePeriodPicker();
+}
+async function runAlipayImport(){
   if(archiveState.archive_mode)return toast('归档账本为只读，不能修改数据');
-  const btn=$('#importAlipayBtn');if(btn)btn.disabled=true;
+  const btns=$$('.js-import-alipay');btns.forEach(b=>b.disabled=true);
   try{
     const res=await ImportAlipayBill();
     if(!res)return;
     showBillImportResult(res);
     toast(`支付宝账单导入完成：成功 ${res.imported} 笔`);
-    ledgerInitialized=false;
-    await refreshAssets();await loadConfig();loadOverview();await refreshStatsDateRange();
-    if($('#assetsPage').classList.contains('active'))loadAssets();
-    if($('#assetFlowsPage').classList.contains('active'))loadAssetFlows();
-    if($('#ledgerPage').classList.contains('active')){await configureLedgerTime()}
-    if($('#statsPage').classList.contains('active'))configurePeriodPicker();
+    await refreshAfterBillImport();
   }catch(error){toast(typeof error==='string'?error:(error.message||'支付宝账单导入失败'))}
-  finally{if(btn)btn.disabled=false}
-};
-$('#importWechatBtn').onclick=()=>toast('微信账单导入暂未开放');
+  finally{btns.forEach(b=>b.disabled=false)}
+}
+async function runWechatImport(){
+  if(archiveState.archive_mode)return toast('归档账本为只读，不能修改数据');
+  const btns=$$('.js-import-wechat');btns.forEach(b=>b.disabled=true);
+  try{
+    const res=await ImportWechatBill();
+    if(!res)return;
+    showBillImportResult(res);
+    toast(`微信支付账单导入完成：成功 ${res.imported} 笔`);
+    await refreshAfterBillImport();
+  }catch(error){toast(typeof error==='string'?error:(error.message||'微信支付账单导入失败'))}
+  finally{btns.forEach(b=>b.disabled=false)}
+}
+$$('.js-import-alipay').forEach(btn=>btn.onclick=()=>runAlipayImport());
+$$('.js-import-wechat').forEach(btn=>btn.onclick=()=>runWechatImport());
 
 // ---------- 账本归档 / 归档只读查看 ----------
 function formatArchiveSize(size){
@@ -484,7 +539,7 @@ async function reloadAllDataAfterArchive(){
   try{await loadOverview()}catch(e){console.warn(e)}
   const active=document.querySelector('.page.active');
   if(!active)return;
-  if(active.id==='ledgerPage'){ledgerInitialized=false;await configureLedgerTime()}
+  if(active.id==='ledgerPage'){populateLedgerChannelFilter();await populateLedgerCategories();loadLedger()}
   else if(active.id==='assetsPage')await loadAssets();
   else if(active.id==='assetFlowsPage')await loadAssetFlows();
   else if(active.id==='statsPage')await configurePeriodPicker();
@@ -617,8 +672,10 @@ async function exportLedger(){
   const kind=$('#kindFilter').value,cat=$('#categoryFilter').value,keyword=$('#searchInput').value.trim();
   if(kind!=='all')params.set('kind',kind);
   if(cat!=='all')params.set('category',cat);
+  const channel=$('#channelFilter')?.value||'all';if(channel!=='all')params.set('channel',channel);
   if(keyword)params.set('keyword',keyword);
-  if(ledgerYear){params.set('period',ledgerMonth?'month':'year');params.set('date_key',ledgerMonth?ledgerYear+'-'+ledgerMonth:ledgerYear)}
+  const startDate=$('#ledgerStartDate')?.value||'',endDate=$('#ledgerEndDate')?.value||'';
+  if(startDate)params.set('start',startDate);if(endDate)params.set('end',endDate);
   try{
     const saved=await ExportLedger(params.toString());
     if(saved)toast('Excel 已导出：'+saved);
@@ -629,18 +686,18 @@ async function exportLedger(){
 }
 $('#exportBtn').onclick=exportLedger;
 
-function openAssetForm(item=null){if(archiveState.archive_mode)return toast('归档账本为只读，不能修改数据');editingAssetId=item?.id||null;const form=$('#assetForm');form.reset();$('#assetFormTitle').textContent=item?'编辑资产账户':'新增资产账户';form.elements.name.value=item?.name||'';form.elements.kind.value=item?.kind||'电子钱包';const balanceInput=form.elements.balance;balanceInput.value=item?.balance_pending?'':(item?.balance??0);balanceInput.placeholder=item?.balance_pending?'请输入当前账户余额':'0.00';form.elements.note.value=item?.note||'';$('#assetModal').classList.add('open');$('#assetModal').setAttribute('aria-hidden','false')}
-async function loadAssets(){updateAssetCache(await api('/api/assets'));const total=assets.reduce((sum,item)=>sum+(item.balance_pending?0:Number(item.balance||0)),0);$('#assetTotal').textContent=money(total);$('#assetList').innerHTML=assets.length?assets.map(item=>`<article class="asset-card"><div class="asset-icon">${item.kind==='信用卡'||item.kind==='银行卡'?'卡':item.kind==='现金'?'现':item.kind==='投资账户'?'投':'账'}</div><div class="asset-info"><button type="button" class="asset-name-link" data-flow-asset="${item.id}">${escapeHtml(item.name)}</button><small>${escapeHtml(item.kind)}${item.note?' · '+escapeHtml(item.note):''}${item.balance_pending?' · 请编辑填写当前余额':''}</small></div><strong class="${item.balance_pending?'asset-pending-balance':''}">${item.balance_pending?'待设置余额':money(item.balance)}</strong><div class="asset-actions"><button type="button" data-edit-asset="${item.id}" title="编辑">✎</button><button type="button" data-delete-asset="${item.id}" title="删除" class="delete">×</button></div></article>`).join(''):'<div class="empty-assets">暂无资产账户，请先新增微信、支付宝、银行卡等账户</div>';$$('[data-flow-asset]').forEach(button=>button.onclick=()=>openAssetFlowPage(Number(button.dataset.flowAsset)));$$('[data-edit-asset]').forEach(button=>button.onclick=()=>openAssetForm(assets.find(item=>item.id===Number(button.dataset.editAsset))));$$('[data-delete-asset]').forEach(button=>button.onclick=async()=>{const item=assets.find(asset=>asset.id===Number(button.dataset.deleteAsset));const ok=await confirmAction('确认删除资产','确认删除资产账户“'+item.name+'”吗？若该账户已有记账记录，将不能删除。','确认删除');if(!ok)return;await api('/api/assets/'+item.id,{method:'DELETE'});toast('资产账户已删除');await refreshAssets();loadAssets()})}
-function openAssetFlowPage(assetId){selectedAssetFlowId=assetId;location.hash='assetFlows';navigate('assetFlows')}
-async function loadAssetFlows(){updateAssetCache(await api('/api/assets'));if(!assets.length){$('#assetFlowSelect').innerHTML='<option value="">暂无资产账户</option>';$('#assetFlowName').textContent='—';$('#assetFlowBalance').textContent='¥0.00';$('#assetFlowChange').textContent='¥0.00';$('#assetFlowList').innerHTML='<tr><td colspan="5" class="empty-assets">请先在资产台账新增账户</td></tr>';return}if(!assets.some(asset=>asset.id===selectedAssetFlowId))selectedAssetFlowId=assets[0].id;$('#assetFlowSelect').innerHTML=assets.map(asset=>`<option value="${asset.id}"${asset.id===selectedAssetFlowId?' selected':''}>${escapeHtml(asset.name)}</option>`).join('');const item=assets.find(asset=>asset.id===selectedAssetFlowId);const params=new URLSearchParams();const start=$('#assetFlowStart').value,end=$('#assetFlowEnd').value;if(start)params.set('start',start);if(end)params.set('end',end);const rows=await api('/api/assets/'+selectedAssetFlowId+'/ledger'+(params.size?'?'+params:''));$('#assetFlowName').textContent=item.name;$('#assetFlowBalance').textContent=item.balance_pending?'待设置余额':money(item.balance);const change=rows.reduce((sum,row)=>sum+Number(row.change_amount||0),0);$('#assetFlowChange').textContent=(change>=0?'':'-')+'¥'+Math.abs(change).toFixed(2);$('#assetFlowList').innerHTML=rows.length?rows.map(row=>{const value=Number(row.change_amount||0),time=String(row.created_at||'').replace('T',' ').slice(0,19);return `<tr class="asset-flow-row"><td>${escapeHtml(time)}</td><td>${escapeHtml(row.reason)}</td><td class="${value>=0?'income-money':'expense-money'}">${value>=0?'+':'-'}${Math.abs(value).toFixed(2)}</td><td>${Number(row.balance_before).toFixed(2)}</td><td>${Number(row.balance_after).toFixed(2)}</td></tr>`}).join(''):'<tr><td colspan="5" class="empty-assets">所选时间范围内暂无流水记录</td></tr>'}
+function openAssetForm(item=null){if(archiveState.archive_mode)return toast('归档账本为只读，不能修改数据');editingAssetId=item?.id||null;const form=$('#assetForm');form.reset();$('#assetFormTitle').textContent=item?'编辑资产账户':'新增资产账户';form.elements.name.value=item?.name||'';form.elements.kind.value=item?.kind||'电子钱包';const balanceInput=form.elements.balance;balanceInput.value=item?.balance_pending?'':(item?.balance??'');balanceInput.placeholder=item?.balance_pending?'待设置，可暂不填写':'不填表示暂不设置';form.elements.note.value=item?.note||'';$('#assetModal').classList.add('open');$('#assetModal').setAttribute('aria-hidden','false')}
+async function loadAssets(){updateAssetCache(await api('/api/assets'));const total=assets.reduce((sum,item)=>sum+(item.balance_pending?0:Number(item.balance||0)),0);$('#assetTotal').textContent=money(total);$('#assetList').innerHTML=assets.length?assets.map(item=>`<article class="asset-card"><div class="asset-icon">${item.kind==='信用卡'||item.kind==='银行卡'?'卡':item.kind==='现金'?'现':item.kind==='投资账户'?'投':'账'}</div><div class="asset-info"><button type="button" class="asset-name-link" data-flow-asset="${item.id}">${escapeHtml(item.name)}</button><small>${escapeHtml(item.kind)}${item.note?' · '+escapeHtml(item.note):''}${item.balance_pending?' · 暂未设置余额':(item.balance_set_at?' · 余额更新于 '+escapeHtml(String(item.balance_set_at).slice(0,19)):'')}</small></div><strong class="${item.balance_pending?'asset-pending-balance':''}">${item.balance_pending?'待设置余额':money(item.balance)}</strong><div class="asset-actions"><button type="button" data-edit-asset="${item.id}" title="编辑">✎</button><button type="button" data-delete-asset="${item.id}" title="删除" class="delete">×</button></div></article>`).join(''):'<div class="empty-assets">暂无资产账户，请先新增微信、支付宝、银行卡等账户</div>';$$('[data-flow-asset]').forEach(button=>button.onclick=()=>openAssetFlowPage(Number(button.dataset.flowAsset)));$$('[data-edit-asset]').forEach(button=>button.onclick=()=>openAssetForm(assets.find(item=>item.id===Number(button.dataset.editAsset))));$$('[data-delete-asset]').forEach(button=>button.onclick=async()=>{const item=assets.find(asset=>asset.id===Number(button.dataset.deleteAsset));const ok=await confirmAction('确认删除资产','确认删除资产账户“'+item.name+'”吗？若该账户已有记账记录，将不能删除。','确认删除');if(!ok)return;await api('/api/assets/'+item.id,{method:'DELETE'});toast('资产账户已删除');await refreshAssets();loadAssets()})}
+function openAssetFlowPage(assetId){selectedAssetFlowId=assetId;assetFlowPage=1;location.hash='assetFlows';navigate('assetFlows')}
+async function loadAssetFlows(page=assetFlowPage){assetFlowPage=Math.max(1,Number(page)||1);updateAssetCache(await api('/api/assets'));if(!assets.length){$('#assetFlowSelect').innerHTML='<option value="">暂无资产账户</option>';$('#assetFlowName').textContent='—';$('#assetFlowBalance').textContent='¥0.00';$('#assetFlowChange').textContent='¥0.00';$('#assetFlowList').innerHTML='<tr><td colspan="3" class="empty-assets">请先在资产台账新增账户</td></tr>';$('#assetFlowPager').innerHTML='';return}if(!assets.some(asset=>asset.id===selectedAssetFlowId))selectedAssetFlowId=assets[0].id;$('#assetFlowSelect').innerHTML=assets.map(asset=>`<option value="${asset.id}"${asset.id===selectedAssetFlowId?' selected':''}>${escapeHtml(asset.name)}</option>`).join('');const item=assets.find(asset=>asset.id===selectedAssetFlowId);const params=new URLSearchParams();const start=$('#assetFlowStart').value,end=$('#assetFlowEnd').value;if(start)params.set('start',start);if(end)params.set('end',end);params.set('page',String(assetFlowPage));params.set('page_size',String(PAGE_SIZE));const data=await api('/api/assets/'+selectedAssetFlowId+'/ledger?'+params);const rows=Array.isArray(data)?data:(data.items||[]);assetFlowTotal=Array.isArray(data)?rows.length:Number(data.total||0);assetFlowTotalPages=Array.isArray(data)?1:Number(data.total_pages||0);if(!Array.isArray(data)&&data.page)assetFlowPage=Number(data.page)||1;$('#assetFlowName').textContent=item.name;$('#assetFlowBalance').textContent=item.balance_pending?'待设置余额':money(item.balance);const change=Array.isArray(data)?rows.reduce((sum,row)=>sum+Number(row.change_amount||0),0):Number(data.change_total||0);$('#assetFlowChange').textContent=(change>=0?'':'-')+'¥'+Math.abs(change).toFixed(2);$('#assetFlowList').innerHTML=rows.length?rows.map(row=>{const value=Number(row.change_amount||0),time=String(row.created_at||'').replace('T',' ').slice(0,19);return `<tr class="asset-flow-row"><td>${escapeHtml(time)}</td><td class="${value>=0?'income-money':'expense-money'}">${value>=0?'+':'-'}${Math.abs(value).toFixed(2)}</td><td>${escapeHtml(row.reason||'—')}</td></tr>`}).join(''):'<tr><td colspan="3" class="empty-assets">所选时间范围内暂无流水记录</td></tr>';renderPcPager($('#assetFlowPager'),assetFlowPage,assetFlowTotalPages,assetFlowTotal,p=>loadAssetFlows(p));}
 function updateAssetCache(list){assets=Array.isArray(list)?list:[];channels=assets.map(item=>item.name);const sel=$('[name="channel"]');if(sel)sel.innerHTML=channels.length?channels.map(name=>`<option>${escapeHtml(name)}</option>`).join(''):'<option value="">请先登记资产账户</option>'}
 async function refreshAssets(){updateAssetCache(await api('/api/assets'))}
-$('#assetFlowSelect').onchange=()=>{selectedAssetFlowId=Number($('#assetFlowSelect').value);loadAssetFlows()};
-$('#assetFlowStart').onchange=()=>{const start=$('#assetFlowStart').value,end=$('#assetFlowEnd').value;if(start&&end&&start>end){$('#assetFlowStart').value=end};loadAssetFlows()};
-$('#assetFlowEnd').onchange=()=>{const start=$('#assetFlowStart').value,end=$('#assetFlowEnd').value;if(start&&end&&start>end){$('#assetFlowEnd').value=start};loadAssetFlows()};
-$('#assetFlowClear').onclick=()=>{$('#assetFlowStart').value='';$('#assetFlowEnd').value='';loadAssetFlows()};
+$('#assetFlowSelect').onchange=()=>{selectedAssetFlowId=Number($('#assetFlowSelect').value);assetFlowPage=1;loadAssetFlows()};
+$('#assetFlowStart').onchange=()=>{const start=$('#assetFlowStart').value,end=$('#assetFlowEnd').value;if(start&&end&&start>end){$('#assetFlowStart').value=end};assetFlowPage=1;loadAssetFlows()};
+$('#assetFlowEnd').onchange=()=>{const start=$('#assetFlowStart').value,end=$('#assetFlowEnd').value;if(start&&end&&start>end){$('#assetFlowEnd').value=start};assetFlowPage=1;loadAssetFlows()};
+$('#assetFlowClear').onclick=()=>{$('#assetFlowStart').value='';$('#assetFlowEnd').value='';assetFlowPage=1;loadAssetFlows()};
 $('#addAssetBtn').onclick=()=>openAssetForm();
-$('#assetForm').onsubmit=async event=>{event.preventDefault();const fd=new FormData(event.target);const payload={name:fd.get('name').trim(),kind:fd.get('kind'),balance:Number(fd.get('balance')),note:fd.get('note').trim()};if(!payload.name)return toast('请输入账户名称');const ok=await confirmAction(editingAssetId?'确认修改资产':'确认新增资产',editingAssetId?'确认保存对该资产账户的修改吗？':'确认新增该资产账户吗？','确认保存');if(!ok)return;try{await api(editingAssetId?'/api/assets/'+editingAssetId:'/api/assets',{method:editingAssetId?'PUT':'POST',body:JSON.stringify(payload)});closeModal('assetModal');toast(editingAssetId?'资产账户已修改':'资产账户已新增');await refreshAssets();loadAssets()}catch(error){toast(error.message)}};
+$('#assetForm').onsubmit=async event=>{event.preventDefault();const fd=new FormData(event.target);const rawBalance=String(fd.get('balance')??'').trim();const pending=rawBalance==='';const payload={name:String(fd.get('name')||'').trim(),kind:fd.get('kind'),balance:pending?0:Number(rawBalance),balance_pending:pending,note:fd.get('note').trim()};if(!payload.name)return toast('请输入账户名称');if(!pending&&!Number.isFinite(payload.balance))return toast('请输入正确的余额');const ok=await confirmAction(editingAssetId?'确认修改资产':'确认新增资产',editingAssetId?'确认保存对该资产账户的修改吗？':'确认新增该资产账户吗？','确认保存');if(!ok)return;try{await api(editingAssetId?'/api/assets/'+editingAssetId:'/api/assets',{method:editingAssetId?'PUT':'POST',body:JSON.stringify(payload)});closeModal('assetModal');toast(editingAssetId?'资产账户已修改':'资产账户已新增');await refreshAssets();loadAssets()}catch(error){toast(error.message)}};
 
 /* ============ 账户管理（独立平台账号密码登记） ============ */
 async function loadAccounts(){

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>只为你记账</title>
-  <link rel="stylesheet" href="/static/css/style.css?v=20261229h">
+  <link rel="stylesheet" href="/static/css/style.css?v=20261230b">
 </head>
 <body>
 <div class="app-shell">
@@ -18,8 +18,8 @@
       <button class="nav-item" data-page="stats"><span class="nav-icon">▥</span>统计报表</button>
       <button class="nav-item" data-page="system"><span class="nav-icon">☰</span>设置</button>
     </nav>
-    <div class="sidebar-actions"><button class="sidebar-add" id="quickAdd"><span>＋</span>记一笔</button></div>
-    <div class="sidebar-foot"><span class="status-dot"></span>数据已本地保存<span class="version-tag">v2.2.1</span></div>
+    <div class="sidebar-actions"><button class="sidebar-add sidebar-import js-import-alipay" type="button">支付宝账单导入</button><button class="sidebar-add sidebar-import js-import-wechat" type="button">微信账单导入</button><button class="sidebar-add" id="quickAdd"><span>＋</span>记一笔</button></div>
+    <div class="sidebar-foot"><span class="status-dot"></span>数据已本地保存<span class="version-tag">v2.3.0</span></div>
   </aside>
   <main>
     <div class="archive-mode-banner" id="archiveModeBanner" hidden><span>当前正在查看归档账本：</span><b id="archiveModeName"></b><span id="archiveModeHint">（只读，不能修改数据）</span><button type="button" class="ghost-btn" id="archiveModeReturn">关闭窗口</button></div>
@@ -48,15 +48,17 @@
 
     <section class="page" id="ledgerPage">
       <div class="toolbar">
-        <select id="ledgerYearSelect" aria-label="选择年份"></select>
         <select id="kindFilter"><option value="all">全部类型</option><option value="income">收入</option><option value="expense">支出</option></select>
         <select id="categoryFilter"><option value="all">全部分类</option></select>
-        <div class="search-wrap"><span>⌕</span><input id="searchInput" placeholder="搜索备注..."></div>
+        <select id="channelFilter"><option value="all">全部收支账户</option></select>
+        <div class="search-wrap"><span>⌕</span><input id="searchInput" placeholder="搜索备注 / 分类 / 收支账户"></div>
+        <div class="ledger-date-range"><span>日期</span><input id="ledgerStartDate" type="date" aria-label="开始日期"><span>至</span><input id="ledgerEndDate" type="date" aria-label="结束日期"></div>
         <button class="secondary-btn" id="exportBtn" type="button">导出 Excel</button>
+        <button class="secondary-btn toolbar-import-btn js-import-alipay" type="button">支付宝账单导入</button>
+        <button class="secondary-btn toolbar-import-btn js-import-wechat" type="button">微信账单导入</button>
         <button class="primary-btn" id="addBtn">＋ 记一笔</button>
-        <div class="ledger-month-row" id="ledgerMonthRow"></div>
       </div>
-      <div class="ledger-panel"><div class="ledger-head"><span>记账时间</span><span>分类</span><span>渠道</span><span>备注</span><span>金额</span><span>操作</span></div><div id="ledgerList"></div></div>
+      <div class="ledger-panel"><div class="ledger-head"><span>记账时间</span><span>分类</span><span>收支账户</span><span>备注</span><span>金额</span><span>操作</span></div><div id="ledgerList"></div><div class="pagination-bar" id="ledgerPager"></div></div>
     </section>
 
     <section class="page" id="statsPage">
@@ -100,7 +102,7 @@
       <article class="panel sync-panel"><div class="panel-head"><div><p class="eyebrow">SYNC</p><h3>移动端同步</h3></div></div><div class="setting-row"><div><b>开启同步通道</b><small>开启后移动端可把账本同步到本机（仅同一局域网）</small></div><label class="switch"><input type="checkbox" id="optSyncEnabled"><span class="slider"></span></label></div><div id="syncDetail" class="sync-detail" style="display:none"><div class="sync-info"><div class="sync-info-item"><span class="sync-label">局域网地址</span><span class="sync-value" id="syncAddr">—</span></div><div class="sync-info-item"><span class="sync-label">配对码</span><span class="sync-code-wrap"><span class="sync-value sync-code" id="syncCode">—</span><button class="eye-btn" id="syncCodeToggle" type="button" title="显示配对码" aria-label="显示或隐藏配对码">👁</button></span></div><div class="sync-info-item"><span class="sync-label">配对码有效期</span><span class="sync-value">5 分钟自动刷新 · 剩余 <span id="syncCodeCountdown">--:--</span></span></div><div class="sync-info-item"><span class="sync-label">新设备默认有效期</span><select id="syncDefaultValidity" class="sync-validity-select"><option value="1">1 天</option><option value="3">3 天</option><option value="7">7 天</option><option value="15">15 天</option><option value="30">30 天</option></select></div></div><div class="sync-tip">在手机端「设置 → 连接 PC 端」输入以上地址与配对码完成连接；配对码每 5 分钟自动刷新，有新设备配对成功后会立即刷新。</div><div class="sync-devices"><div class="sync-devices-title">已配对设备</div><div id="syncDevices"></div></div></div><div id="syncConflicts" class="sync-conflicts" style="display:none"></div></article>
       <article class="panel archive-panel">
         <div class="panel-head"><div><p class="eyebrow">ARCHIVE</p><h3>账本归档</h3></div></div>
-        <p class="archive-hint">请先确认手机端已完成同步并与 PC 端数据一致。点击「立即归档」只会把当前数据库复制为 <code>account-from-开始时间-to-结束时间.db</code> 保存到归档目录，当前账本不会变化。请先点击「查看」在新窗口验证归档版本，确认无误后手动点击「立即初始化」；初始化后才会清空当前全部明细和资产流水，资产台账余额保持不变，并为每个资产写入一条「初始余额」流水，且初始化后不能回滚。手机端点击「从 PC 端初始化」后会与 PC 当前状态保持一致。</p>
+        <p class="archive-hint">请先确认手机端已完成同步并与 PC 端数据一致。点击「立即归档」只会把当前数据库复制为 <code>account-from-开始时间-to-结束时间.db</code> 保存到归档目录，当前账本不会变化。请先点击「查看」在新窗口验证归档版本，确认无误后手动点击「立即初始化」；初始化后才会清空当前全部明细和资产流水，资产台账余额保持不变，且初始化后不能回滚。手机端点击「从 PC 端初始化」后会与 PC 当前状态保持一致。</p>
         <div class="archive-actions"><button class="primary-btn" id="archiveBtn" type="button">立即归档</button><button class="secondary-btn" id="openArchiveBtn" type="button">打开归档账本</button></div>
         <div class="archive-pending" id="archivePending" hidden>
           <div class="archive-pending-info"><span>待初始化归档版本：<b id="archivePendingName"></b></span><small>请先查看归档版本，确认无误后点击「立即初始化」</small></div>
@@ -111,7 +113,6 @@
       </article>
       <article class="panel desktop-settings-panel"><div class="panel-head"><div><p class="eyebrow">DESKTOP</p><h3>桌面行为</h3></div></div><div class="setting-row"><div><b>开机自动启动</b><small>随 Windows 登录自动运行，无需管理员权限</small></div><label class="switch"><input type="checkbox" id="optAutostart"><span class="slider"></span></label></div><div class="setting-actions"><button class="primary-btn" id="saveSystemConfig" type="button">保存桌面设置</button></div></article>
       <article class="panel restore-panel"><div class="panel-head"><div><p class="eyebrow">DATA</p><h3>数据恢复</h3></div></div><p class="restore-hint">从外部备份文件（.db）恢复数据，会覆盖当前所有记录；当前库会先自动备份为 account.db.bak.* 以防意外。</p><div class="restore-row"><input type="file" id="restoreFile" accept=".db,.sqlite,.sqlite3"><button class="primary-btn" id="restoreBtn" type="button">立即恢复</button></div></article>
-      <article class="panel bill-import-panel"><div class="panel-head"><div><p class="eyebrow">IMPORT</p><h3>账单导入</h3></div></div><p class="restore-hint">导入支付宝导出的交易明细 CSV（支持 GBK / UTF-8 编码），以交易订单号作为唯一标识，重复记录会自动跳过。导入时会自动创建未登记的资产账户，余额可稍后在「资产台账」中填写；填写当前余额后会自动倒推期初余额并生成完整资产流水。</p><div class="restore-row bill-import-row"><button class="primary-btn" id="importAlipayBtn" type="button">支付宝账单导入</button><button class="secondary-btn" id="importWechatBtn" type="button">微信账单导入</button></div><div class="bill-import-result" id="billImportResult" hidden></div></article>
     </section>
 
     <section class="page" id="accountsPage">
@@ -134,12 +135,12 @@
         <div class="asset-flow-date"><label>开始日期<input id="assetFlowStart" type="date"></label><span>至</span><label>结束日期<input id="assetFlowEnd" type="date"></label><button class="secondary-btn" id="assetFlowClear" type="button">清空筛选</button></div>
       </div>
       <article class="panel asset-flow-summary"><div><span>当前资产</span><strong id="assetFlowName">—</strong></div><div><span>当前余额</span><strong id="assetFlowBalance">¥0.00</strong></div><div><span>筛选变动合计</span><strong id="assetFlowChange">¥0.00</strong></div></article>
-      <article class="panel asset-flow-panel"><div class="asset-flow-table-wrap"><table class="asset-flow-table"><colgroup><col class="asset-flow-col-time"><col class="asset-flow-col-reason"><col class="asset-flow-col-change"><col class="asset-flow-col-before"><col class="asset-flow-col-after"></colgroup><thead><tr><th>时间</th><th>变动原因</th><th>变动金额</th><th>变动前余额</th><th>变动后余额</th></tr></thead><tbody id="assetFlowList"></tbody></table></div></article>
+      <article class="panel asset-flow-panel"><div class="asset-flow-table-wrap"><table class="asset-flow-table"><colgroup><col class="asset-flow-col-time"><col class="asset-flow-col-change"><col class="asset-flow-col-reason"></colgroup><thead><tr><th>交易时间</th><th>变动金额</th><th>变动原因</th></tr></thead><tbody id="assetFlowList"></tbody></table></div><div class="pagination-bar" id="assetFlowPager"></div></article>
     </section>
   </main>
 </div>
 
-<div class="modal-backdrop" id="assetModal" aria-hidden="true"><div class="modal"><div class="modal-head"><div><p class="eyebrow">ASSET ACCOUNT</p><h2 id="assetFormTitle">新增资产账户</h2></div><button class="icon-btn" data-close="assetModal">×</button></div><form id="assetForm"><div class="form-grid"><label>账户名称<input name="name" maxlength="50" placeholder="例如：招商银行储蓄卡" required></label><label>账户类型<select name="kind"><option>电子钱包</option><option>银行卡</option><option>信用卡</option><option>投资账户</option><option>现金</option><option>其他</option></select></label><label>当前余额<div class="amount-input"><span>¥</span><input name="balance" type="number" step="0.01" value="0" required></div></label><label>备注<input name="note" maxlength="300" placeholder="可填写尾号或说明"></label></div><div class="modal-actions"><button type="button" class="secondary-btn" data-close="assetModal">取消</button><button type="submit" class="primary-btn">保存资产</button></div></form></div></div>
+<div class="modal-backdrop" id="assetModal" aria-hidden="true"><div class="modal"><div class="modal-head"><div><p class="eyebrow">ASSET ACCOUNT</p><h2 id="assetFormTitle">新增资产账户</h2></div><button class="icon-btn" data-close="assetModal">×</button></div><form id="assetForm"><div class="form-grid"><label>账户名称<input name="name" maxlength="50" placeholder="例如：招商银行储蓄卡" required></label><label>账户类型<select name="kind"><option>电子钱包</option><option>银行卡</option><option>信用卡</option><option>投资账户</option><option>现金</option><option>其他</option></select></label><label>当前余额（可不填）<div class="amount-input"><span>¥</span><input name="balance" type="number" step="0.01" placeholder="不填表示暂不设置"></div></label><label>备注<input name="note" maxlength="300" placeholder="可填写尾号或说明"></label></div><p class="archive-hint">余额可暂不设置；设置后以保存时刻为准，只有该时刻之后记账的明细才会影响余额，之前补记的明细不改变余额。</p><div class="modal-actions"><button type="button" class="secondary-btn" data-close="assetModal">取消</button><button type="submit" class="primary-btn">保存资产</button></div></form></div></div>
 
 <div class="modal-backdrop" id="accountModal" aria-hidden="true"><div class="modal"><div class="modal-head"><div><p class="eyebrow">PLATFORM ACCOUNT</p><h2 id="accountFormTitle">新增账户</h2></div><button class="icon-btn" data-close="accountModal">×</button></div><form id="accountForm"><div class="form-grid"><label>平台名称<input name="platform" maxlength="50" placeholder="例如：淘宝、京东、网银" required></label><label>平台地址<input name="url" maxlength="200" placeholder="https://（可选）"></label><label>账户<input name="account" maxlength="200" placeholder="登录账号 / 手机号 / 邮箱" required></label><label>密码<div class="password-input"><input name="password" type="password" maxlength="200" autocomplete="new-password" placeholder="登录密码（可选）"><button type="button" class="eye-btn" id="accountPwdEye" title="显示/隐藏密码">👁</button></div></label><label class="full">备注<textarea name="note" rows="3" maxlength="300" placeholder="补充说明（可选）"></textarea></label></div><div class="modal-actions"><button type="button" class="secondary-btn" data-close="accountModal">取消</button><button type="submit" class="primary-btn">保存账户</button></div></form></div></div>
 
@@ -169,9 +170,11 @@
 
 <div class="modal-backdrop" id="txAttachmentsModal" aria-hidden="true"><div class="modal"><div class="modal-head"><div><p class="eyebrow">ATTACHMENTS</p><h2>明细附件</h2></div><button class="icon-btn" data-close="txAttachmentsModal">×</button></div><div class="attachment-view-list" id="txAttachmentsBody"></div><div class="modal-actions"><button type="button" class="primary-btn" data-close="txAttachmentsModal">关闭</button></div></div></div>
 
+<div class="modal-backdrop" id="billImportModal" aria-hidden="true"><div class="modal"><div class="modal-head"><div><p class="eyebrow">IMPORT RESULT</p><h2>账单导入结果</h2></div><button class="icon-btn" data-close="billImportModal">×</button></div><div class="bill-import-result" id="billImportResult"></div><div class="modal-actions"><button class="primary-btn" type="button" data-close="billImportModal">关闭</button></div></div></div>
+
 <div class="context-menu" id="ledgerContextMenu" role="menu" hidden><button type="button" data-context-action="detail" role="menuitem">详情</button></div>
 
 <div class="modal-backdrop confirm-backdrop" id="confirmModal" aria-hidden="true"><div class="confirm-modal"><div class="confirm-icon" id="confirmIcon">!</div><h3 id="confirmTitle">确认操作</h3><p id="confirmText">此操作无法撤销，请确认。</p><div class="modal-actions"><button class="secondary-btn" id="confirmCancel">再想想</button><button class="danger-btn" id="confirmOk">确认</button></div></div></div>
 <div class="toast" id="toast"></div>
-<script type="module" src="/static/js/app.js?v=2.2.1"></script>
+<script type="module" src="/static/js/app.js?v=2.3.0.4"></script>
 </body></html>

@@ -7,7 +7,7 @@ let assets = [], channels = [], expenseCategories = [], incomeCategories = [];
 let currentPage = 'assets';
 let editingAssetId = null, editingTxId = null, txKind = 'expense';
 let selectedFlowAssetId = null;
-let ledgerMonth = '';
+let ledgerStartDate = '', ledgerEndDate = '', ledgerChannel = 'all', ledgerFilterReady = false;
 let statsPeriod = 'month';
 let statsRange = { months: [], years: [] };
 let syncInfo = {};
@@ -213,6 +213,80 @@ document.addEventListener('contextmenu', e => { if (!allowTextSelection(e.target
 
 // ---------- 弹窗 ----------
 function openModal(id) { $('#' + id).classList.add('open'); }
+let sheetPickerOnSelect = null, sheetPickerOpenedAt = 0;
+function openSheetPicker(opts) {
+  const options = opts || {};
+  const items = Array.isArray(options.items) ? options.items : [];
+  const title = $('#sheetPickerTitle'), list = $('#sheetPickerList');
+  if (!title || !list) return;
+  sheetPickerOnSelect = typeof options.onSelect === 'function' ? options.onSelect : null;
+  title.textContent = options.title || '请选择';
+  const current = String(options.value == null ? '' : options.value);
+  if (items.length) {
+    list.innerHTML = items.map(item => {
+      const val = String(item && typeof item === 'object' ? item.value : item);
+      const label = String(item && typeof item === 'object' ? item.label : item);
+      const active = val === current;
+      return `<button type="button" class="sheet-picker-item${active ? ' active' : ''}" data-picker-value="${escapeHtml(val)}"><span>${escapeHtml(label)}</span>${active ? '<i>✓</i>' : ''}</button>`;
+    }).join('');
+    list.querySelectorAll('[data-picker-value]').forEach(btn => {
+      btn.onclick = () => {
+        const value = btn.dataset.pickerValue;
+        const callback = sheetPickerOnSelect;
+        closeModal('sheetPickerModal');
+        if (callback) callback(value);
+      };
+    });
+  } else {
+    list.innerHTML = `<div class="sheet-picker-empty">${escapeHtml(options.emptyText || '暂无可选项')}</div>`;
+  }
+  sheetPickerOpenedAt = Date.now();
+  openModal('sheetPickerModal');
+  const active = list.querySelector('.sheet-picker-item.active');
+  if (active && active.scrollIntoView) {
+    setTimeout(() => { try { active.scrollIntoView({ block: 'center' }); } catch (_) {} }, 30);
+  } else {
+    list.scrollTop = 0;
+  }
+}
+function syncSheetSelect(select) {
+  if (!select) return;
+  const wrap = select.closest('.sheet-select');
+  if (!wrap) return;
+  const label = wrap.querySelector('.sheet-select-label');
+  const opt = select.options[select.selectedIndex] || select.options[0];
+  if (label) label.textContent = opt ? opt.textContent : (select.value || '请选择');
+  wrap.classList.toggle('disabled', !!select.disabled);
+}
+function bindSheetSelect(select) {
+  if (!select) return;
+  const wrap = select.closest('.sheet-select');
+  if (!wrap || wrap.dataset.sheetBound === '1') return;
+  wrap.dataset.sheetBound = '1';
+  select.addEventListener('click', e => e.preventDefault());
+  select.addEventListener('mousedown', e => e.preventDefault());
+  wrap.addEventListener('click', e => {
+    e.preventDefault();
+    if (select.disabled) return;
+    openSheetPicker({
+      title: wrap.dataset.pickerTitle || '请选择',
+      items: Array.from(select.options).map(o => ({ value: o.value, label: o.textContent })),
+      value: select.value,
+      onSelect: value => {
+        select.value = value;
+        syncSheetSelect(select);
+        select.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    });
+  });
+  if (typeof MutationObserver !== 'undefined') {
+    new MutationObserver(() => syncSheetSelect(select)).observe(select, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled'] });
+  }
+  syncSheetSelect(select);
+}
+function initSheetSelects(root) {
+  (root || document).querySelectorAll('.sheet-select select').forEach(bindSheetSelect);
+}
 function cleanupTxPendingAttachments() {
   const ids = txPendingAttachments.map(a => a && a.staging_id).filter(Boolean);
   if (ids.length) {
@@ -223,7 +297,7 @@ function cleanupTxPendingAttachments() {
 function closeModal(id) {
   $('#' + id).classList.remove('open');
   if (id === 'txModal') {
-    closeModal('txCategoryPickerModal');
+    closeModal('sheetPickerModal');
     setTxFormReadOnly(false);
     cleanupTxPendingAttachments();
     txAttachments = [];
@@ -237,7 +311,7 @@ function closeModal(id) {
 $$('[data-close]').forEach(b => b.onclick = () => closeModal(b.dataset.close));
 $$('.modal-backdrop').forEach(bg => bg.addEventListener('click', e => {
   if (e.target !== bg || bg.id === 'confirmModal') return;
-  if (bg.id === 'txCategoryPickerModal' && Date.now() - txCategoryPickerOpenedAt < 400) return;
+  if (bg.id === 'sheetPickerModal' && Date.now() - sheetPickerOpenedAt < 400) return;
   closeModal(bg.id);
 }));
 
@@ -258,7 +332,7 @@ $('#confirmCancel').onclick = () => closeConfirm(false);
 
 window.__handleBack = function () {
   if ($('#confirmModal').classList.contains('open')) { closeConfirm(false); return true; }
-  for (const id of ['dtPickerModal', 'attPreviewModal', 'txAttachListModal', 'txDetailModal', 'txCategoryPickerModal', 'txActionModal', 'kindPickerModal', 'txModal', 'assetModal', 'filterDrawer']) {
+  for (const id of ['dtPickerModal', 'attPreviewModal', 'txAttachListModal', 'txDetailModal', 'sheetPickerModal', 'txActionModal', 'kindPickerModal', 'txModal', 'assetModal', 'filterDrawer']) {
     if ($('#' + id).classList.contains('open')) { closeModal(id); return true; }
   }
   if (currentPage === 'assets' && $('#assetFlowView').style.display !== 'none') { showAssetOverview(); loadAssets(); return true; }
@@ -280,11 +354,12 @@ function navigate(page) {
 $$('.nav-item').forEach(n => n.onclick = () => navigate(n.dataset.page));
 function startAddTx() {
   refreshChannels();
-  if (!channels.length) { toast('请先在资产台账登记资产账户'); navigate('assets'); return; }
   openModal('kindPickerModal');
 }
 $('#navAddTx').onclick = () => startAddTx();
 $$('#kindPickerModal [data-kind]').forEach(btn => btn.onclick = () => {
+  refreshChannels();
+  if (!channels.length) { closeModal('kindPickerModal'); toast('请先在资产台账登记资产账户'); navigate('assets'); return; }
   const kind = btn.dataset.kind;
   closeModal('kindPickerModal');
   openTxForm(null, kind);
@@ -311,9 +386,9 @@ function loadAssets() {
   $('#assetList').innerHTML = assets.length ? assets.map(a => `
     <div class="asset-card" data-open-flow="${a.id}">
       <div class="asset-icon">${assetIconText(a.kind)}</div>
-      <div class="asset-info"><b>${escapeHtml(a.name)}</b><small>${escapeHtml(a.kind)}${a.note ? ' · ' + escapeHtml(a.note) : ''}</small></div>
+      <div class="asset-info"><b>${escapeHtml(a.name)}</b><small>${escapeHtml(a.kind)}${a.note ? ' · ' + escapeHtml(a.note) : ''}${a.balance_pending ? ' · 暂未设置余额' : (a.balance_set_at ? ' · 余额更新于 ' + escapeHtml(String(a.balance_set_at).slice(0, 19)) : '')}</small></div>
       <div class="asset-right">
-        <strong class="${Number(a.balance) < 0 ? 'expense-money' : ''}">${money(a.balance)}</strong>
+        <strong class="${a.balance_pending ? 'asset-pending-balance' : (Number(a.balance) < 0 ? 'expense-money' : '')}">${a.balance_pending ? '待设置余额' : money(a.balance)}</strong>
         <button type="button" data-edit-asset="${a.id}">调整</button>
       </div>
     </div>`).join('') : `<div class="empty-box">还没有资产账户<br/>点击右上角「＋ 新增账户」登记第一笔资产</div>`;
@@ -337,22 +412,30 @@ function openAssetForm(item) {
   form.elements.name.value = item ? item.name : '';
   form.elements.name.readOnly = !!item;
   form.elements.kind.value = item ? item.kind : '银行卡';
-  form.elements.balance.value = item ? item.balance : '';
+  form.elements.balance.value = item ? (item.balance_pending ? '' : item.balance) : '';
+  form.elements.balance.placeholder = item && item.balance_pending ? '待设置，可暂不填写' : '不填表示暂不设置';
   form.elements.note.value = item ? (item.note || '') : '';
-  $('#assetFormHint').style.display = item ? 'block' : 'none';
+  $('#assetFormHint').style.display = 'block';
+  $('#assetFormHint').textContent = item && item.balance_pending
+    ? '填写当前账户余额并保存后，以保存时刻为余额基准；之后记账的明细才会影响余额，之前补记的明细不改变余额。'
+    : '余额可暂不设置；填写后以保存时刻为准，只有该时刻之后记账的明细才会影响余额。账户名称为跨端识别标识，创建后不可修改。';
   openModal('assetModal');
 }
 $('#addAssetBtn').onclick = () => openAssetForm(null);
 $('#assetForm').onsubmit = async e => {
   e.preventDefault();
   const fd = new FormData(e.target);
+  const rawBalance = String(fd.get('balance') ?? '').trim();
+  const pending = rawBalance === '';
+  const balance = pending ? 0 : Number(rawBalance);
+  if (!pending && !Number.isFinite(balance)) return toast('请输入正确的余额');
   try {
     if (editingAssetId) {
-      const payload = { kind: fd.get('kind'), balance: Number(fd.get('balance') || 0), note: (fd.get('note') || '').trim() };
+      const payload = { kind: fd.get('kind'), balance, balance_pending: pending, note: (fd.get('note') || '').trim() };
       api(`/api/assets/${editingAssetId}`, { method: 'PUT', body: JSON.stringify(payload) });
-      toast('资产账户已更新');
+      toast(pending ? '已设为暂不设置余额' : '资产账户已更新');
     } else {
-      const payload = { name: (fd.get('name') || '').trim(), kind: fd.get('kind'), balance: Number(fd.get('balance') || 0), note: (fd.get('note') || '').trim() };
+      const payload = { name: (fd.get('name') || '').trim(), kind: fd.get('kind'), balance, balance_pending: pending, note: (fd.get('note') || '').trim() };
       if (!payload.name) return toast('请输入账户名称');
       api('/api/assets', { method: 'POST', body: JSON.stringify(payload) });
       toast('资产账户已登记');
@@ -373,34 +456,67 @@ function openAssetFlows(id) {
   $('#mainScroll').scrollTop = 0;
   renderFlows();
 }
+let flowState = { assetId: null, page: 0, totalPages: 0, total: 0, items: [], asset: null };
+function fetchFlowPage(page, append) {
+  const data = api(`/api/assets/${flowState.assetId}/ledger?page=${page}&page_size=${MOBILE_PAGE_SIZE}`);
+  const items = data.items || [];
+  flowState.asset = data.asset || flowState.asset;
+  flowState.items = append ? flowState.items.concat(items) : items;
+  flowState.page = Number(data.page || page);
+  flowState.total = Number(data.total || 0);
+  flowState.totalPages = Number(data.total_pages || 0);
+  renderFlowList(append);
+}
+function renderFlowList(keepScroll) {
+  const a = flowState.asset || {};
+  const items = flowState.items;
+  $('#flowAssetName').textContent = a.name || '—';
+  $('#flowBalance').textContent = a.balance_pending ? '待设置余额' : money(a.balance);
+  $('#flowKind').textContent = `${a.kind || ''}${a.note ? ' · ' + a.note : ''}${a.balance_pending ? ' · 请填写当前余额' : ''}`;
+  $('#flowCount').textContent = `共 ${flowState.total} 条`;
+  const box = $('#flowList'), top = box.scrollTop;
+  box.innerHTML = items.length ? items.map(l => {
+    const positive = Number(l.change_amount) >= 0;
+    return `<div class="flow-row">
+      <div class="flow-top"><span class="flow-reason">${escapeHtml(l.reason || '资产变动')}</span>
+      <span class="flow-change ${positive ? 'income-money' : 'expense-money'}">${positive ? '+' : ''}${Number(l.change_amount).toFixed(2)}</span></div>
+      <div class="flow-meta"><span>${escapeHtml(String(l.created_at || '').replace('T', ' ').slice(0, 19))}</span></div>
+    </div>`;
+  }).join('') : '<div class="empty-box">该账户暂无流水</div>';
+  if (keepScroll) box.scrollTop = top;
+}
+function loadMoreFlows() {
+  if (flowState.page >= flowState.totalPages) return;
+  fetchFlowPage(flowState.page + 1, true);
+}
 function renderFlows() {
   const id = Number(selectedFlowAssetId || 0);
   if (!id) return;
   try {
-    const data = api(`/api/assets/${id}/ledger`);
-    const a = data.asset, items = data.items || [];
-    $('#flowAssetName').textContent = a.name;
-    $('#flowBalance').textContent = money(a.balance);
-    $('#flowKind').textContent = `${a.kind}${a.note ? ' · ' + a.note : ''}`;
-    $('#flowCount').textContent = `共 ${items.length} 条`;
-    $('#flowList').innerHTML = items.length ? items.map(l => {
-      const positive = Number(l.change_amount) >= 0;
-      return `<div class="flow-row">
-        <div class="flow-top"><span class="flow-reason">${escapeHtml(l.reason || '资产变动')}</span>
-        <span class="flow-change ${positive ? 'income-money' : 'expense-money'}">${positive ? '+' : ''}${Number(l.change_amount).toFixed(2)}</span></div>
-        <div class="flow-meta"><span>${escapeHtml(String(l.created_at || '').replace('T', ' ').slice(0, 19))}</span><span>${Number(l.balance_before).toFixed(2)} → ${Number(l.balance_after).toFixed(2)}</span></div>
-      </div>`;
-    }).join('') : '<div class="empty-box">该账户暂无流水</div>';
+    flowState = { assetId: id, page: 0, totalPages: 0, total: 0, items: [], asset: null };
+    fetchFlowPage(1, false);
   } catch (err) { toast(err.message); }
 }
+$('#flowList').addEventListener('scroll', () => {
+  const el = $('#flowList');
+  if (flowState.assetId && flowState.page < flowState.totalPages && el.scrollTop + el.clientHeight >= el.scrollHeight - 120) loadMoreFlows();
+});
 $('#flowBackBtn').onclick = () => { showAssetOverview(); loadAssets(); };
 
 // ---------- 明细账本 ----------
-function ledgerMonthOptions() {
-  const range = api('/api/date-range');
-  const set = new Set(range.months || []);
-  set.add(nowMonthStr());
-  return Array.from(set).sort().reverse();
+const MOBILE_PAGE_SIZE = 50;
+let ledgerState = { page: 0, totalPages: 0, total: 0, items: [], income: 0, expense: 0 };
+function ledgerDefaultDateRange() {
+  const today = todayStr();
+  return { start: today.slice(0, 8) + '01', end: today };
+}
+function ensureLedgerDateRange() {
+  if (ledgerFilterReady) return;
+  const range = ledgerDefaultDateRange();
+  ledgerStartDate = range.start;
+  ledgerEndDate = range.end;
+  ledgerChannel = 'all';
+  ledgerFilterReady = true;
 }
 function populateLedgerCategories() {
   const sel = $('#categoryFilter');
@@ -415,53 +531,99 @@ function populateLedgerCategories() {
   });
   sel.innerHTML = '<option value="all">全部分类</option>' + cats.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
   sel.value = cats.includes(cur) ? cur : 'all';
+  syncSheetSelect(sel);
 }
-function ensureFilterMonthOptions() {
-  const months = ledgerMonthOptions();
-  if (!ledgerMonth || (ledgerMonth !== 'all' && !months.includes(ledgerMonth))) ledgerMonth = months[0] || nowMonthStr();
-  const msel = $('#ledgerMonthSelect');
-  msel.innerHTML = months.map(m => `<option value="${m}">${m.slice(0, 4)}年${Number(m.slice(5, 7))}月</option>`).join('') + '<option value="all">全部月份</option>';
-  msel.value = ledgerMonth;
+function populateLedgerChannelFilter() {
+  const sel = $('#ledgerChannelFilter');
+  if (!sel) return;
+  const names = Array.from(new Set((channels || []).map(n => String(n || '').trim()).filter(Boolean)));
+  if (ledgerChannel !== 'all' && !names.includes(ledgerChannel)) ledgerChannel = 'all';
+  sel.innerHTML = '<option value="all">全部收支账户</option>' + names.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('');
+  sel.value = ledgerChannel;
+  syncSheetSelect(sel);
+}
+function syncLedgerFilterControls() {
+  ensureLedgerDateRange();
+  const startEl = $('#ledgerStartDate'), endEl = $('#ledgerEndDate');
+  if (startEl) startEl.value = ledgerStartDate;
+  if (endEl) endEl.value = ledgerEndDate;
+  populateLedgerChannelFilter();
+  syncSheetSelect($('#kindFilter'));
+  syncSheetSelect($('#categoryFilter'));
 }
 function updateFilterBadge() {
-  const months = ledgerMonthOptions();
-  const def = months[0] || nowMonthStr();
+  ensureLedgerDateRange();
+  const def = ledgerDefaultDateRange();
   const kind = $('#kindFilter').value, cat = $('#categoryFilter').value;
   let n = 0;
   if (kind !== 'all') n++;
   if (cat !== 'all') n++;
-  if (ledgerMonth && ledgerMonth !== def) n++;
+  if (ledgerChannel !== 'all') n++;
+  if (ledgerStartDate !== def.start || ledgerEndDate !== def.end) n++;
   const badge = $('#filterCount');
   if (!badge) return;
   if (n > 0) { badge.textContent = n; badge.style.display = 'inline-block'; }
   else badge.style.display = 'none';
 }
 function loadLedgerPage() {
+  ensureLedgerDateRange();
   refreshChannels();
-  ensureFilterMonthOptions();
+  populateLedgerChannelFilter();
   populateLedgerCategories();
   loadLedger();
 }
 function openFilterDrawer() {
+  ensureLedgerDateRange();
   refreshChannels();
-  ensureFilterMonthOptions();
   populateLedgerCategories();
+  syncLedgerFilterControls();
   updateFilterBadge();
   openModal('filterDrawer');
 }
-function loadLedger() {
-  refreshChannels();
-  updateFilterBadge();
+function ledgerQueryParams(page) {
+  ensureLedgerDateRange();
   const kind = $('#kindFilter').value, cat = $('#categoryFilter').value, kw = $('#searchInput').value.trim();
   const params = new URLSearchParams();
   if (kind !== 'all') params.set('kind', kind);
   if (cat !== 'all') params.set('category', cat);
+  if (ledgerChannel !== 'all') params.set('channel', ledgerChannel);
+  if (ledgerStartDate) params.set('start', ledgerStartDate);
+  if (ledgerEndDate) params.set('end', ledgerEndDate);
   if (kw) params.set('keyword', kw);
-  if (ledgerMonth && ledgerMonth !== 'all') { params.set('period', 'month'); params.set('date_key', ledgerMonth); }
-  const items = api('/api/transactions?' + params.toString());
-  let income = 0, expense = 0;
-  items.forEach(i => { if (i.kind === 'income') income += Number(i.amount); else expense += Number(i.amount); });
-  $('#ledgerSummary').innerHTML = `<span>共<b>${items.length}</b>笔　　<b class="income-money">收入${money(income).replace('¥','')}元</b>　　<b class="expense-money">支出${money(expense).replace('¥','')}元</b></span>`;
+  params.set('page', String(page));
+  params.set('page_size', String(MOBILE_PAGE_SIZE));
+  return params;
+}
+function loadLedger() {
+  refreshChannels();
+  updateFilterBadge();
+  const params = ledgerQueryParams(1);
+  const data = api('/api/transactions?' + params.toString());
+  const items = Array.isArray(data) ? data : (data.items || []);
+  ledgerState.items = items;
+  ledgerState.page = Array.isArray(data) ? 1 : Number(data.page || 1);
+  ledgerState.total = Array.isArray(data) ? items.length : Number(data.total || 0);
+  ledgerState.totalPages = Array.isArray(data) ? 1 : Number(data.total_pages || 0);
+  ledgerState.income = Array.isArray(data) ? items.filter(i => i.kind === 'income').reduce((s, i) => s + Number(i.amount || 0), 0) : Number(data.income_total || 0);
+  ledgerState.expense = Array.isArray(data) ? items.filter(i => i.kind === 'expense').reduce((s, i) => s + Number(i.amount || 0), 0) : Number(data.expense_total || 0);
+  renderLedgerList();
+}
+function loadMoreLedger() {
+  if (ledgerState.page >= ledgerState.totalPages) return;
+  const params = ledgerQueryParams(ledgerState.page + 1);
+  const data = api('/api/transactions?' + params.toString());
+  const items = Array.isArray(data) ? data : (data.items || []);
+  if (!items.length) { ledgerState.page = ledgerState.totalPages; return; }
+  ledgerState.items = ledgerState.items.concat(items);
+  ledgerState.page = Number(data.page || (ledgerState.page + 1));
+  ledgerState.totalPages = Number(data.total_pages || ledgerState.totalPages);
+  const box = $('#ledgerList'), top = box.scrollTop;
+  renderLedgerList();
+  box.scrollTop = top;
+}
+function renderLedgerList() {
+  const items = ledgerState.items;
+  $('#ledgerSummary').innerHTML = `<span>共<b>${ledgerState.total}</b>笔　　<b class="income-money">收入${money(ledgerState.income)}元</b>　　<b class="expense-money">支出${money(ledgerState.expense)}元</b></span>`;
   const groups = {};
   items.forEach(i => {
     const d = i.date || '未知日期';
@@ -507,6 +669,10 @@ function loadLedger() {
   $('#ledgerList').innerHTML = ledgerHtml;
   bindLedgerRows(items);
 }
+$('#ledgerList').addEventListener('scroll', () => {
+  const el = $('#ledgerList');
+  if (ledgerState.page < ledgerState.totalPages && el.scrollTop + el.clientHeight >= el.scrollHeight - 120) loadMoreLedger();
+});
 let suppressLedgerClickUntil = 0;
 let txActionItem = null;
 function bindLedgerRows(items) {
@@ -592,17 +758,23 @@ $('#kindFilter').onchange = () => populateLedgerCategories();
 $('#openFilterBtn').onclick = openFilterDrawer;
 $('#filterForm').onsubmit = e => {
   e.preventDefault();
-  ledgerMonth = $('#ledgerMonthSelect').value;
+  let start = $('#ledgerStartDate').value || '';
+  let end = $('#ledgerEndDate').value || '';
+  if (start && end && start > end) { const tmp = start; start = end; end = tmp; }
+  ledgerStartDate = start;
+  ledgerEndDate = end;
+  ledgerChannel = $('#ledgerChannelFilter').value || 'all';
   closeModal('filterDrawer');
   loadLedger();
 };
 $('#filterResetBtn').onclick = () => {
-  const months = ledgerMonthOptions();
-  $('#ledgerMonthSelect').value = months[0] || nowMonthStr();
+  const range = ledgerDefaultDateRange();
+  ledgerStartDate = range.start;
+  ledgerEndDate = range.end;
+  ledgerChannel = 'all';
   $('#kindFilter').value = 'all';
   populateLedgerCategories();
   $('#categoryFilter').value = 'all';
-  ledgerMonth = $('#ledgerMonthSelect').value;
   closeModal('filterDrawer');
   loadLedger();
 };
@@ -610,10 +782,7 @@ $('#searchInput').oninput = () => { clearTimeout(loadLedger._t); loadLedger._t =
 
 // ---------- 分类输入：点击手填，长按从底部选择历史分类 ----------
 let txCategoryLongPressAt = 0;
-let txCategoryPickerOpenedAt = 0;
 function openTxCategoryPicker() {
-  const listEl = $('#txCategoryPickerList');
-  if (!listEl) return;
   const items = [];
   try {
     const all = api('/api/transactions') || [];
@@ -623,23 +792,19 @@ function openTxCategoryPicker() {
     });
   } catch (_) {}
   const label = txKind === 'income' ? '收入' : '支出';
-  const title = $('#txCategoryPickerTitle');
-  if (title) title.textContent = `选择历史${label}分类`;
-  listEl.innerHTML = items.length
-    ? items.map(c => `<button type="button" class="category-picker-item" data-cat-value="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('')
-    : '<div class="category-picker-empty">暂无历史分类，关闭后点击输入框手填</div>';
-  listEl.querySelectorAll('[data-cat-value]').forEach(btn => {
-    btn.onclick = () => {
-      const input = $('#txCategoryInput');
+  const input = $('#txCategoryInput');
+  openSheetPicker({
+    title: `选择历史${label}分类`,
+    items: items.map(c => ({ value: c, label: c })),
+    value: input ? input.value : '',
+    emptyText: '暂无历史分类，关闭后点击输入框手填',
+    onSelect: c => {
       if (input) {
-        input.value = btn.dataset.catValue;
+        input.value = c;
         try { input.blur(); } catch (_) {}
       }
-      closeModal('txCategoryPickerModal');
-    };
+    }
   });
-  txCategoryPickerOpenedAt = Date.now();
-  openModal('txCategoryPickerModal');
 }
 (function initTxCategoryPicker() {
   const input = $('#txCategoryInput');
@@ -1015,6 +1180,7 @@ function setTxFormReadOnly(readOnly) {
   if (!form) return;
   form.classList.toggle('detail-mode', txDetailMode);
   form.querySelectorAll('input,select,textarea').forEach(el => { el.disabled = txDetailMode; });
+  form.querySelectorAll('.sheet-select select').forEach(syncSheetSelect);
   const actions = $('.tx-attachment-actions'); if (actions) actions.style.display = txDetailMode ? 'none' : '';
   const hint = $('.tx-attachment-hint');
   if (hint) hint.textContent = txDetailMode ? '点击附件可预览，多张图片可左右切换' : '支持拍照或一次选择多个图片、PDF 等文件；单个不超过 20MB，每笔最多 20 个';
@@ -1034,6 +1200,7 @@ function openTxForm(item, initialKind, detail) {
   form.elements.amount.value = item ? item.amount : '';
   form.elements.channel.innerHTML = channels.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
   form.elements.channel.value = item ? item.channel : channels[0];
+  syncSheetSelect(form.elements.channel);
   const txDate = item ? (item.date || '') : todayStr();
   const itemTime = item ? (normalizeTimeValue(item.time) || timePartFromCreated(item.created_at) || '00:00:00') : localTimeStr();
   const dtInput = $('#txDateTime');
@@ -1274,6 +1441,46 @@ function loadSettingsPage() {
   if (!expenseCategories.length || !incomeCategories.length || !syncInputsFilled) loadConfigAndRender();
   else populateLedgerCategories();
 }
+function renderBillImportResult(r) {
+  const box = $('#billImportResult');
+  if (!box) return;
+  box.style.display = 'block';
+  const created = Array.isArray(r.created_accounts) ? r.created_accounts : [];
+  const existing = Array.isArray(r.existing_accounts) ? r.existing_accounts : [];
+  let html = `<div><b>${escapeHtml(r.file_name || '账单')}</b></div>`;
+  html += `<div>共 ${Number(r.total || 0)} 条，成功导入 ${Number(r.imported || 0)} 条（支出 ${Number(r.expense_count || 0)} / 收入 ${Number(r.income_count || 0)}）</div>`;
+  if (Number(r.duplicate_count || 0)) html += `<div>重复跳过 ${Number(r.duplicate_count || 0)} 条</div>`;
+  if (Number(r.internal_count || 0)) html += `<div>内部划转跳过 ${Number(r.internal_count || 0)} 条</div>`;
+  if (Number(r.invalid_count || 0)) html += `<div>无效跳过 ${Number(r.invalid_count || 0)} 条</div>`;
+  if (created.length) html += `<div>新建账户（待设置余额）：${created.map(escapeHtml).join('、')}</div>`;
+  if (existing.length) html += `<div>已有账户（已重建流水）：${existing.map(escapeHtml).join('、')}</div>`;
+  if (created.length) html += `<div class="bill-import-tip">请到「资产台账」点击对应账户填写当前余额，系统会自动倒推期初余额并重建流水。</div>`;
+  box.innerHTML = html;
+}
+async function runBillImport(btn, provider) {
+  const label = provider === 'wechat' ? '微信支付账单' : '支付宝账单';
+  if (!btn) return;
+  btn.disabled = true;
+  try {
+    const res = await bridgeCall('pickBillFile');
+    if (!res || res.cancelled) return;
+    if (!res.ok) return toast(res.error || `${label}导入失败`);
+    const r = res.result || {};
+    renderBillImportResult(r);
+    const created = Array.isArray(r.created_accounts) ? r.created_accounts : [];
+    toast(`${label}导入完成：成功 ${Number(r.imported || 0)} 笔` + (created.length ? `，新建账户 ${created.length} 个，请到资产台账填写余额` : ''));
+    closeModal('kindPickerModal');
+    try { refreshChannels(); loadAssets(); loadConfigAndRender(); } catch (_) {}
+    navigate('ledger');
+    autoSync(true);
+  } catch (err) {
+    toast((err && err.message) || `${label}导入失败`);
+  } finally {
+    btn.disabled = false;
+  }
+}
+$('#importAlipayBtn').onclick = () => runBillImport($('#importAlipayBtn'), 'alipay');
+$('#importWechatBtn').onclick = () => runBillImport($('#importWechatBtn'), 'wechat');
 function loadConfigAndRender() {
   const cfg = api('/api/config');
   expenseCategories = cfg.expense_categories || [];
@@ -1374,6 +1581,7 @@ $('#disconnectBtn').onclick = async () => {
 
 // ---------- 启动 ----------
 (function init() {
+  initSheetSelects();
   loadConfigAndRender();
   getSyncInfo();
   refreshChannels();

@@ -89,9 +89,13 @@ func TestImportAlipayBillCreatesAccountsAndReverseLedger(t *testing.T) {
 	if err := svc.DB.QueryRow(`SELECT COUNT(*) FROM assets WHERE balance_pending = 1 AND balance = 0`).Scan(&pending); err != nil || pending != 3 {
 		t.Fatalf("pending assets = %d, err=%v", pending, err)
 	}
-	var ledgerCount int
-	if err := svc.DB.QueryRow(`SELECT COUNT(*) FROM asset_ledgers l JOIN assets a ON a.id = l.asset_id WHERE a.name = '支付宝账户余额'`).Scan(&ledgerCount); err != nil || ledgerCount != 1 {
-		t.Fatalf("pending asset ledger count = %d, want 1 (initial only), err=%v", ledgerCount, err)
+	var oldLedgerTable int
+	if err := svc.DB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'asset_ledgers'`).Scan(&oldLedgerTable); err != nil || oldLedgerTable != 0 {
+		t.Fatalf("asset_ledgers table should not exist, count=%d err=%v", oldLedgerTable, err)
+	}
+	var pendingTxCount int
+	if err := svc.DB.QueryRow(`SELECT COUNT(*) FROM transactions WHERE channel = '支付宝账户余额'`).Scan(&pendingTxCount); err != nil {
+		t.Fatal(err)
 	}
 	var kind, category, channel, note, date, txTime string
 	var amount float64
@@ -129,16 +133,15 @@ func TestImportAlipayBillCreatesAccountsAndReverseLedger(t *testing.T) {
 		t.Fatalf("unexpected updated asset: %+v", out)
 	}
 	assertLedgerChain(t, svc, "支付宝账户余额", 1000, []ledgerExpect{
-		{change: 1025, before: 0, after: 1025, refType: "asset"},
-		{change: -25.5, before: 1025, after: 999.5, refType: "transaction"},
-		{change: 0.5, before: 999.5, after: 1000, refType: "transaction"},
+		{change: -25.5, refType: "transaction"},
+		{change: 0.5, refType: "transaction"},
 	})
 	var pendingFlag int
 	var opening, manual float64
 	if err := svc.DB.QueryRow(`SELECT balance_pending, sync_opening_balance, sync_manual_delta FROM assets WHERE id = ?`, assetID).Scan(&pendingFlag, &opening, &manual); err != nil {
 		t.Fatal(err)
 	}
-	if pendingFlag != 0 || round2(opening) != 1025 || round2(manual) != 0 {
+	if pendingFlag != 0 || round2(opening) != 1000 || round2(manual) != 0 {
 		t.Fatalf("asset pending=%d opening=%.2f manual=%.2f", pendingFlag, opening, manual)
 	}
 }
@@ -181,9 +184,8 @@ func TestImportAlipayBillIntoExistingAccount(t *testing.T) {
 	if res.Imported != 2 || len(res.CreatedAccounts) != 0 || len(res.ExistingAccounts) != 1 || res.ExistingAccounts[0] != "支付宝账户余额" {
 		t.Fatalf("unexpected result: %+v", res)
 	}
-	assertLedgerChain(t, svc, "支付宝账户余额", 580, []ledgerExpect{
-		{change: 500, before: 0, after: 500, refType: "asset"},
-		{change: 100, before: 500, after: 600, refType: "transaction"},
-		{change: -20, before: 600, after: 580, refType: "transaction"},
+	assertLedgerChain(t, svc, "支付宝账户余额", 500, []ledgerExpect{
+		{change: 100, refType: "transaction"},
+		{change: -20, refType: "transaction"},
 	})
 }

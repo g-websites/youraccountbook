@@ -1,4 +1,4 @@
-﻿package api
+package api
 
 import (
 	"bytes"
@@ -307,7 +307,7 @@ func TestTransactionCreateAndIdempotent(t *testing.T) {
 	state := e.enableSync(port)
 	token := e.pair(port, state, "android-test")
 	ev := syncEvent("u-create-1", "transaction.create", "2026-12-01T10:00:00",
-		map[string]any{"kind": "expense", "category": "餐饮", "channel": "支付宝", "amount": 50, "note": "午饭", "date": "2026-12-01"})
+		map[string]any{"kind": "expense", "category": "餐饮", "channel": "支付宝", "amount": 50, "note": "午饭", "date": "2099-12-01"})
 	results := e.push(port, token, []any{ev}, "android-test")
 	if results[0].(map[string]any)["result"] != "accepted" {
 		t.Fatalf("want accepted: %v", results)
@@ -343,12 +343,12 @@ func TestTransactionUpdateMoneyChangeReversesBalance(t *testing.T) {
 	state := e.enableSync(port)
 	token := e.pair(port, state, "android-test")
 	e.push(port, token, []any{syncEvent("u-up-1", "transaction.create", "2026-12-01T10:00:00",
-		map[string]any{"kind": "expense", "category": "餐饮", "channel": "现金", "amount": 100, "note": "", "date": "2026-12-01"})}, "android-test")
+		map[string]any{"kind": "expense", "category": "餐饮", "channel": "现金", "amount": 100, "note": "", "date": "2099-12-01"})}, "android-test")
 	if got := e.assetBalance("现金"); got != -100.0 {
 		t.Fatalf("want -100, got %v", got)
 	}
 	e.push(port, token, []any{syncEvent("u-up-1", "transaction.update", "2026-12-01T10:01:00",
-		map[string]any{"kind": "expense", "category": "餐饮", "channel": "现金", "amount": 30, "note": "", "date": "2026-12-01"})}, "android-test")
+		map[string]any{"kind": "expense", "category": "餐饮", "channel": "现金", "amount": 30, "note": "", "date": "2099-12-01"})}, "android-test")
 	if got := e.assetBalance("现金"); got != -30.0 {
 		t.Fatalf("want -30, got %v", got)
 	}
@@ -359,12 +359,12 @@ func TestTransactionDeleteReversesBalance(t *testing.T) {
 	state := e.enableSync(port)
 	token := e.pair(port, state, "android-test")
 	e.push(port, token, []any{syncEvent("u-del-1", "transaction.create", "2026-12-01T10:00:00",
-		map[string]any{"kind": "income", "category": "工资", "channel": "银行卡", "amount": 5000, "note": "", "date": "2026-12-01"})}, "android-test")
+		map[string]any{"kind": "income", "category": "工资", "channel": "银行卡", "amount": 5000, "note": "", "date": "2099-12-01"})}, "android-test")
 	if got := e.assetBalance("银行卡"); got != 5000.0 {
 		t.Fatalf("want 5000, got %v", got)
 	}
 	e.push(port, token, []any{syncEvent("u-del-1", "transaction.delete", "2026-12-01T10:02:00",
-		map[string]any{"kind": "income", "category": "工资", "channel": "银行卡", "amount": 5000, "note": "", "date": "2026-12-01"})}, "android-test")
+		map[string]any{"kind": "income", "category": "工资", "channel": "银行卡", "amount": 5000, "note": "", "date": "2099-12-01"})}, "android-test")
 	if got := e.assetBalance("银行卡"); got != 0.0 {
 		t.Fatalf("want 0, got %v", got)
 	}
@@ -429,7 +429,7 @@ func TestSnapshotReturnsFullLedgerAndRequiresToken(t *testing.T) {
 	e.push(port, token, []any{
 		syncEvent("u-snap-1", "asset.balance_fix", "2026-12-01T09:00:00", map[string]any{"name": "现金", "balance": 1000}),
 		syncEvent("u-snap-2", "transaction.create", "2026-12-01T10:00:00",
-			map[string]any{"kind": "expense", "category": "餐饮", "channel": "现金", "amount": 66.6, "note": "午饭", "date": "2026-12-01"}),
+			map[string]any{"kind": "expense", "category": "餐饮", "channel": "现金", "amount": 66.6, "note": "午饭", "date": "2099-12-01"}),
 	}, "android-test")
 	if code, _ := lanCall(port, http.MethodGet, "/sync/snapshot", nil, ""); code != 401 {
 		t.Fatalf("snapshot without token => %d, want 401", code)
@@ -461,15 +461,20 @@ func TestSnapshotReturnsFullLedgerAndRequiresToken(t *testing.T) {
 	if !cashOK {
 		t.Fatalf("snapshot 现金 balance should be 933.4: %v", assets)
 	}
-	ledgers := data["asset_ledgers"].([]any)
-	found := false
-	for _, it := range ledgers {
-		if it.(map[string]any)["asset_name"] == "现金" {
-			found = true
+	if _, hasLedgers := data["asset_ledgers"]; hasLedgers {
+		t.Fatalf("snapshot should not sync derived asset_ledgers: %v", data["asset_ledgers"])
+	}
+	openingOK := false
+	for _, it := range assets {
+		a := it.(map[string]any)
+		if a["name"] == "现金" {
+			if ob, ok := a["opening_balance"].(float64); ok && ob == 1000 {
+				openingOK = true
+			}
 		}
 	}
-	if !found {
-		t.Fatalf("snapshot missing asset_ledgers for 现金")
+	if !openingOK {
+		t.Fatalf("snapshot asset should carry opening_balance for recalculation: %v", assets)
 	}
 	if !containsAny(data["expense_categories"], "餐饮") {
 		t.Fatalf("snapshot missing expense_categories: %v", data["expense_categories"])
@@ -911,7 +916,7 @@ func TestSyncRecordsBidirectionalAndConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx1, err := e.srv.Svc.CreateTransaction(models.TransactionIn{
-		Kind: "expense", Category: "餐饮", Channel: "微信", Amount: 10, Note: "午饭", Date: "2026-12-28",
+		Kind: "expense", Category: "餐饮", Channel: "微信", Amount: 10, Note: "午饭", Date: "2099-12-28",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -939,9 +944,9 @@ func TestSyncRecordsBidirectionalAndConflict(t *testing.T) {
 	}
 	androidNew := []any{
 		map[string]any{"entity_type": "asset", "entity_uuid": "and-asset-cash", "action": "upsert", "op_uuid": "and-op-cash", "pending": true,
-			"payload": map[string]any{"sync_uuid": "and-asset-cash", "name": "现金", "kind": "现金", "balance": 20, "opening_balance": 20, "manual_delta": 0, "note": "", "created_at": "2026-12-28 10:00:00"}},
+			"payload": map[string]any{"sync_uuid": "and-asset-cash", "name": "现金", "kind": "现金", "balance": 20, "opening_balance": 20, "manual_delta": 0, "balance_set_at": "2026-12-28 10:00:00", "note": "", "created_at": "2026-12-28 10:00:00"}},
 		map[string]any{"entity_type": "transaction", "entity_uuid": "and-tx-1", "action": "upsert", "op_uuid": "and-op-tx1", "pending": true,
-			"payload": map[string]any{"sync_uuid": "and-tx-1", "kind": "income", "category": "工资", "channel": "现金", "amount": 8, "note": "红包", "date": "2026-12-28", "created_at": "2026-12-28 10:01:00", "attachments": []any{}}},
+			"payload": map[string]any{"sync_uuid": "and-tx-1", "kind": "income", "category": "工资", "channel": "现金", "amount": 8, "note": "红包", "date": "2099-12-28", "created_at": "2026-12-28 10:01:00", "attachments": []any{}}},
 	}
 	androidRecs = mergeAndroidRecords(androidRecs, androidNew)
 	out3 := recordsSyncCall(t, port, token, androidRecs, nil)
@@ -972,7 +977,7 @@ func TestSyncRecordsBidirectionalAndConflict(t *testing.T) {
 	}
 	// 3) 同一笔明细两端同时修改 -> 冲突挂起，不自动覆盖。
 	pcTx, err := e.srv.Svc.CreateTransaction(models.TransactionIn{
-		Kind: "expense", Category: "交通", Channel: "支付宝", Amount: 20, Note: "地铁", Date: "2026-12-28",
+		Kind: "expense", Category: "交通", Channel: "支付宝", Amount: 20, Note: "地铁", Date: "2099-12-28",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -985,14 +990,14 @@ func TestSyncRecordsBidirectionalAndConflict(t *testing.T) {
 	recordsSyncCall(t, port, token, androidRecs, nil)
 	// PC 改金额
 	if _, err := e.srv.Svc.UpdateTransaction(pcTx.ID, models.TransactionIn{
-		Kind: "expense", Category: "交通", Channel: "支付宝", Amount: 25, Note: "地铁涨价", Date: "2026-12-28",
+		Kind: "expense", Category: "交通", Channel: "支付宝", Amount: 25, Note: "地铁涨价", Date: "2099-12-28",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	// Android 同时改同一笔
 	androidRecs = mergeAndroidRecords(androidRecs, []any{
 		map[string]any{"entity_type": "transaction", "entity_uuid": pcTxUUID, "action": "upsert", "op_uuid": "android-conflict-op", "pending": true,
-			"payload": map[string]any{"sync_uuid": pcTxUUID, "kind": "expense", "category": "交通", "channel": "支付宝", "amount": 30.0, "note": "安卓改", "date": "2026-12-28", "created_at": pcTx.CreatedAt, "attachments": []any{}}},
+			"payload": map[string]any{"sync_uuid": pcTxUUID, "kind": "expense", "category": "交通", "channel": "支付宝", "amount": 30.0, "note": "安卓改", "date": "2099-12-28", "created_at": pcTx.CreatedAt, "attachments": []any{}}},
 	})
 	outC := recordsSyncCall(t, port, token, androidRecs, nil)
 	conflicts := outC["conflicts"].([]any)
@@ -1022,7 +1027,6 @@ func TestSyncRecordsBidirectionalAndConflict(t *testing.T) {
 		t.Fatalf("after Android wins, alipay balance should be 20, got %v", pcBal)
 	}
 }
-
 
 func TestSyncRecordsAttachmentFlow(t *testing.T) {
 	e, port := newSyncEnv(t)
@@ -1080,5 +1084,45 @@ func TestSyncRecordsAttachmentFlow(t *testing.T) {
 	var stored string
 	if err := e.srv.Svc.DB.QueryRow(`SELECT stored_name FROM transaction_attachments WHERE sync_uuid='and-att-1'`).Scan(&stored); err != nil || stored == "" || stored[:7] == "pending" {
 		t.Fatalf("attachment should be stored: %q err=%v", stored, err)
+	}
+}
+
+func TestSyncRecordsBaselineDriftAlignsToPcWithoutConflict(t *testing.T) {
+	e, port := newSyncEnv(t)
+	state := e.enableSync(port)
+	token := e.pair(port, state, "baseline-drift-device")
+	if _, err := e.srv.Svc.CreateAsset(models.AssetIn{Name: "微信", Kind: "电子钱包", Balance: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.srv.Svc.CreateTransaction(models.TransactionIn{Kind: "expense", Category: "餐饮", Channel: "微信", Amount: 10, Note: "午饭", Date: "2026-12-23"}); err != nil {
+		t.Fatal(err)
+	}
+	out1 := recordsSyncCall(t, port, token, []any{}, nil)
+	androidRecs := toAndroidAsRecords(out1, false)
+	if len(androidRecs) == 0 {
+		t.Fatal("expected PC baseline records for Android")
+	}
+	// 模拟旧版 Android 基线：操作号前缀不同且载荷缺字段，但双方都已是非待同步状态。
+	for _, it := range androidRecs {
+		m := it.(map[string]any)
+		m["op_uuid"] = "base:" + m["entity_type"].(string) + ":" + m["entity_uuid"].(string)
+		if m["entity_type"] == "asset" {
+			p := m["payload"].(map[string]any)
+			p["balance"] = -999.0
+			p["opening_balance"] = 0.0
+		}
+	}
+	out2 := recordsSyncCall(t, port, token, androidRecs, nil)
+	if n := len(out2["conflicts"].([]any)); n != 0 {
+		t.Fatalf("baseline drift should not create conflicts, got %d: %v", n, out2["conflicts"])
+	}
+	if len(out2["to_android"].([]any)) == 0 {
+		t.Fatalf("PC should send authoritative records to align drifted Android baseline")
+	}
+	// Android 应用 PC 下发记录后，下一轮应变一致且不再下发、不产生冲突。
+	recs2 := mergeAndroidRecords(androidRecs, toAndroidAsRecords(out2, false))
+	out3 := recordsSyncCall(t, port, token, recs2, nil)
+	if len(out3["to_android"].([]any)) != 0 || len(out3["conflicts"].([]any)) != 0 {
+		t.Fatalf("after alignment should converge: to=%v conflicts=%v", out3["to_android"], out3["conflicts"])
 	}
 }

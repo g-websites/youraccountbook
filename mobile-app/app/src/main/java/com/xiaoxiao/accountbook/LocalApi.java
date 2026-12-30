@@ -42,7 +42,7 @@ import java.util.UUID;
 public class LocalApi {
 
     static final String DB_NAME = "accountbook.db";
-    static final int DB_VERSION = 5;
+    static final int DB_VERSION = 9;
     static final long MAX_ATTACHMENT_BYTES = 20L * 1024 * 1024;
     static final int MAX_ATTACHMENTS_PER_TX = 20;
 
@@ -73,16 +73,25 @@ public class LocalApi {
             if (tableExists(db, "assets")) {
                 if (!hasColumn(db, "assets", "sync_opening_balance")) db.execSQL("ALTER TABLE assets ADD COLUMN sync_opening_balance REAL");
                 if (!hasColumn(db, "assets", "sync_manual_delta")) db.execSQL("ALTER TABLE assets ADD COLUMN sync_manual_delta REAL NOT NULL DEFAULT 0");
+                if (!hasColumn(db, "assets", "balance_pending")) db.execSQL("ALTER TABLE assets ADD COLUMN balance_pending INTEGER NOT NULL DEFAULT 0");
+                if (!hasColumn(db, "assets", "balance_set_at")) db.execSQL("ALTER TABLE assets ADD COLUMN balance_set_at TEXT");
             }
-            if (tableExists(db, "transactions") && !hasColumn(db, "transactions", "sync_derived")) {
-                db.execSQL("ALTER TABLE transactions ADD COLUMN sync_derived INTEGER NOT NULL DEFAULT 0");
-            }
-            if (tableExists(db, "transactions") && !hasColumn(db, "transactions", "time")) {
-                db.execSQL("ALTER TABLE transactions ADD COLUMN time TEXT");
+            if (tableExists(db, "transactions")) {
+                if (!hasColumn(db, "transactions", "sync_derived")) {
+                    db.execSQL("ALTER TABLE transactions ADD COLUMN sync_derived INTEGER NOT NULL DEFAULT 0");
+                }
+                if (!hasColumn(db, "transactions", "time")) {
+                    db.execSQL("ALTER TABLE transactions ADD COLUMN time TEXT");
+                }
+                if (!hasColumn(db, "transactions", "external_order_no")) {
+                    db.execSQL("ALTER TABLE transactions ADD COLUMN external_order_no TEXT");
+                }
             }
             createTables(db);
             if (oldVersion < 3) backfillAttachmentSync(db);
             if (oldVersion < 5) LedgerRebuild.migrateTransactionTimeV5(db);
+            if (oldVersion < 8) LedgerRebuild.migrateDropAssetLedgersV8(db);
+            if (oldVersion < 9) LedgerRebuild.migrateBalanceAnchorV9(db);
         }
     }
 
@@ -143,16 +152,13 @@ public class LocalApi {
         db.execSQL("CREATE TABLE IF NOT EXISTS transactions (" +
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, category TEXT NOT NULL, " +
                 "channel TEXT NOT NULL, amount REAL NOT NULL, note TEXT, date TEXT NOT NULL, time TEXT, " +
-                "created_at TEXT, sync_uuid TEXT, sync_derived INTEGER NOT NULL DEFAULT 0)");
+                "created_at TEXT, sync_uuid TEXT, sync_derived INTEGER NOT NULL DEFAULT 0, external_order_no TEXT)");
         db.execSQL("CREATE INDEX IF NOT EXISTS ix_transactions_sync_uuid ON transactions (sync_uuid)");
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS ux_transactions_external_order_no ON transactions (external_order_no) WHERE external_order_no IS NOT NULL AND external_order_no != ''");
         db.execSQL("CREATE TABLE IF NOT EXISTS assets (" +
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, " +
                 "balance REAL NOT NULL DEFAULT 0, note TEXT, created_at TEXT, sync_uuid TEXT, " +
-                "sync_opening_balance REAL, sync_manual_delta REAL NOT NULL DEFAULT 0)");
-        db.execSQL("CREATE TABLE IF NOT EXISTS asset_ledgers (" +
-                "id INTEGER PRIMARY KEY AUTOINCREMENT, asset_id INTEGER NOT NULL, asset_name TEXT NOT NULL, " +
-                "change_amount REAL NOT NULL, balance_before REAL NOT NULL, balance_after REAL NOT NULL, " +
-                "reason TEXT, ref_type TEXT, ref_id INTEGER, created_at TEXT)");
+                "sync_opening_balance REAL, sync_manual_delta REAL NOT NULL DEFAULT 0, balance_pending INTEGER NOT NULL DEFAULT 0, balance_set_at TEXT)");
         db.execSQL("CREATE TABLE IF NOT EXISTS transaction_attachments (" +
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, transaction_id INTEGER NOT NULL, " +
                 "file_name TEXT NOT NULL, stored_name TEXT NOT NULL, mime_type TEXT NOT NULL, " +
@@ -276,7 +282,7 @@ public class LocalApi {
             if (p.equals("/api/assets") && method.equals("POST")) return createAsset(db, in);
             if (p.startsWith("/api/assets/") && p.endsWith("/ledger") && method.equals("GET")) {
                 long id = Long.parseLong(p.split("/")[3]);
-                return assetLedger(db, id);
+                return assetLedger(db, id, query);
             }
             if (p.startsWith("/api/assets/") && method.equals("PUT")) {
                 long id = Long.parseLong(p.split("/")[3]);
@@ -421,41 +427,84 @@ public class LocalApi {
         o.put("note", c.isNull(c.getColumnIndexOrThrow("note")) ? "" : c.getString(c.getColumnIndexOrThrow("note")));
         o.put("created_at", c.isNull(c.getColumnIndexOrThrow("created_at")) ? "" : c.getString(c.getColumnIndexOrThrow("created_at")));
         o.put("sync_uuid", c.isNull(c.getColumnIndexOrThrow("sync_uuid")) ? "" : c.getString(c.getColumnIndexOrThrow("sync_uuid")));
+        int pendingIdx = c.getColumnIndex("balance_pending");
+        o.put("balance_pending", pendingIdx >= 0 && c.getInt(pendingIdx) != 0);
+        int setAtIdx = c.getColumnIndex("balance_set_at");
+        if (setAtIdx >= 0 && !c.isNull(setAtIdx)) {
+            String setAt = LedgerRebuild.normalizeAnchor(c.getString(setAtIdx));
+            if (!setAt.isEmpty()) o.put("balance_set_at", setAt);
+        }
         return o;
     }
 
     private static JSONArray listAssets(SQLiteDatabase db) throws Exception {
         JSONArray arr = new JSONArray();
-        try (Cursor c = db.rawQuery("SELECT id, name, kind, balance, note, created_at, sync_uuid FROM assets ORDER BY id", null)) {
+        try (Cursor c = db.rawQuery("SELECT id, name, kind, balance, note, created_at, sync_uuid, COALESCE(balance_pending, 0) AS balance_pending, balance_set_at FROM assets ORDER BY id", null)) {
             while (c.moveToNext()) arr.put(assetJson(c));
         }
         return arr;
     }
 
     private static JSONObject assetLedger(SQLiteDatabase db, long assetId) throws Exception {
+        return assetLedger(db, assetId, "");
+    }
+
+    private static JSONObject assetLedger(SQLiteDatabase db, long assetId, String query) throws Exception {
         JSONObject out = new JSONObject();
-        try (Cursor c = db.rawQuery("SELECT id, name, kind, balance, note, created_at, sync_uuid FROM assets WHERE id = ?", new String[]{String.valueOf(assetId)})) {
+        try (Cursor c = db.rawQuery("SELECT id, name, kind, balance, note, created_at, sync_uuid, COALESCE(balance_pending, 0) AS balance_pending, balance_set_at FROM assets WHERE id = ?", new String[]{String.valueOf(assetId)})) {
             if (!c.moveToFirst()) throw new ApiError("资产账户不存在");
             out.put("asset", assetJson(c));
         }
+        Map<String, String> q = parseQuery(query);
+        int page = 1, pageSize = 50;
+        boolean paged = q.containsKey("page") || q.containsKey("page_size");
+        if (q.containsKey("page")) {
+            try { page = Math.max(1, Integer.parseInt(trim(q.get("page")))); } catch (Exception e) { throw new ApiError("页码参数不合法"); }
+        }
+        int total = 0;
+        double changeTotal = 0;
+        try (Cursor c = db.rawQuery(
+                "SELECT COUNT(*), COALESCE(SUM(CASE WHEN t.kind = 'income' THEN t.amount ELSE -t.amount END), 0) " +
+                        "FROM transactions t JOIN assets a ON a.name = t.channel WHERE a.id = ?",
+                new String[]{String.valueOf(assetId)})) {
+            if (c.moveToFirst()) { total = c.getInt(0); changeTotal = round2(c.getDouble(1)); }
+        }
+        int totalPages = total <= 0 ? 0 : (total + pageSize - 1) / pageSize;
+        if (paged && page > Math.max(totalPages, 1)) page = Math.max(totalPages, 1);
         JSONArray items = new JSONArray();
-        try (Cursor c = db.rawQuery("SELECT id, asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at FROM asset_ledgers WHERE asset_id = ? ORDER BY id DESC", new String[]{String.valueOf(assetId)})) {
+        // 资产流水直接查询明细账本，不单独维护流水表。
+        String sql = "SELECT t.id, t.kind, t.amount, COALESCE(t.note, ''), t.date, COALESCE(t.time, ''), COALESCE(t.created_at, ''), a.name " +
+                "FROM transactions t JOIN assets a ON a.name = t.channel WHERE a.id = ? " +
+                "ORDER BY t.date DESC, COALESCE(t.time, '') DESC, t.id DESC";
+        if (paged) sql += " LIMIT " + pageSize + " OFFSET " + ((page - 1) * pageSize);
+        try (Cursor c = db.rawQuery(sql, new String[]{String.valueOf(assetId)})) {
             while (c.moveToNext()) {
+                long txId = c.getLong(0);
+                String kind = c.getString(1);
+                double change = round2(c.getDouble(2));
+                if (!"income".equals(kind)) change = round2(-change);
+                String note = c.getString(3);
+                String date = c.getString(4);
+                String txTime = c.getString(5);
+                String createdAt = c.getString(6);
                 JSONObject o = new JSONObject();
-                o.put("id", c.getLong(0));
-                o.put("asset_id", c.getLong(1));
-                o.put("asset_name", c.getString(2));
-                o.put("change_amount", round2(c.getDouble(3)));
-                o.put("balance_before", round2(c.getDouble(4)));
-                o.put("balance_after", round2(c.getDouble(5)));
-                o.put("reason", c.isNull(6) ? "" : c.getString(6));
-                o.put("ref_type", c.isNull(7) ? "" : c.getString(7));
-                o.put("ref_id", c.isNull(8) ? JSONObject.NULL : c.getLong(8));
-                o.put("created_at", c.isNull(9) ? "" : c.getString(9));
+                o.put("id", txId);
+                o.put("asset_id", assetId);
+                o.put("asset_name", c.getString(7));
+                o.put("change_amount", change);
+                o.put("reason", note == null ? "" : note);
+                o.put("ref_type", "transaction");
+                o.put("ref_id", txId);
+                o.put("created_at", LedgerRebuild.txOccurredAt(date, txTime, createdAt));
                 items.put(o);
             }
         }
         out.put("items", items);
+        out.put("total", total);
+        out.put("page", page);
+        out.put("page_size", pageSize);
+        out.put("total_pages", totalPages);
+        out.put("change_total", changeTotal);
         return out;
     }
 
@@ -466,6 +515,7 @@ public class LocalApi {
         String kind = trim(in.optString("kind"));
         if (kind.isEmpty()) kind = inferAssetKind(name);
         double balance = round2(toDouble(in.opt("balance"), 0));
+        boolean pending = in.optBoolean("balance_pending", false);
         String note = trim(in.optString("note"));
         db.beginTransaction();
         try {
@@ -477,24 +527,21 @@ public class LocalApi {
             ContentValues v = new ContentValues();
             v.put("name", name);
             v.put("kind", kind);
-            v.put("balance", balance);
             v.put("note", note);
             v.put("created_at", now);
             v.put("sync_uuid", uuid);
-            v.put("sync_opening_balance", balance);
+            v.put("balance_pending", pending ? 1 : 0);
+            if (pending) {
+                v.put("balance", 0.0);
+                v.put("sync_opening_balance", 0.0);
+                v.putNull("balance_set_at");
+            } else {
+                v.put("balance", balance);
+                v.put("sync_opening_balance", balance);
+                v.put("balance_set_at", now);
+            }
             v.put("sync_manual_delta", 0.0);
             long id = db.insertOrThrow("assets", null, v);
-            ContentValues lv = new ContentValues();
-            lv.put("asset_id", id);
-            lv.put("asset_name", name);
-            lv.put("change_amount", balance);
-            lv.put("balance_before", 0);
-            lv.put("balance_after", balance);
-            lv.put("reason", "登记资产初始余额");
-            lv.put("ref_type", "asset");
-            lv.put("ref_id", id);
-            lv.put("created_at", now);
-            db.insertOrThrow("asset_ledgers", null, lv);
             upsertLocalAssetRecord(db, uuid);
             db.setTransactionSuccessful();
         } finally {
@@ -517,42 +564,47 @@ public class LocalApi {
         String name;
         String note;
         String assetUuid;
-        double oldManual;
+        boolean pending;
+        String oldAnchor = "";
         db.beginTransaction();
         try {
-            try (Cursor c = db.rawQuery("SELECT name, kind, balance, note, COALESCE(sync_uuid, ''), COALESCE(sync_manual_delta, 0) FROM assets WHERE id = ?", new String[]{String.valueOf(id)})) {
+            try (Cursor c = db.rawQuery("SELECT name, kind, balance, note, COALESCE(sync_uuid, ''), COALESCE(balance_pending, 0), COALESCE(balance_set_at, '') FROM assets WHERE id = ?", new String[]{String.valueOf(id)})) {
                 if (!c.moveToFirst()) throw new ApiError("资产账户不存在");
                 name = c.getString(0);
                 newKind = in.has("kind") && !trim(in.optString("kind")).isEmpty() ? trim(in.optString("kind")) : c.getString(1);
                 oldBalance = round2(c.getDouble(2));
                 note = in.has("note") ? trim(in.optString("note")) : (c.isNull(3) ? "" : c.getString(3));
                 assetUuid = c.getString(4);
-                oldManual = round2(c.getDouble(5));
+                pending = c.getInt(5) != 0;
+                oldAnchor = LedgerRebuild.normalizeAnchor(c.getString(6));
             }
             if (assetUuid == null || assetUuid.isEmpty()) {
                 assetUuid = UUID.randomUUID().toString();
             }
+            boolean newPending = in.has("balance_pending") && in.optBoolean("balance_pending", false);
             newBalance = in.has("balance") ? round2(toDouble(in.opt("balance"), oldBalance)) : oldBalance;
-            double delta = round2(newBalance - oldBalance);
             ContentValues v = new ContentValues();
             v.put("kind", newKind);
-            v.put("balance", newBalance);
             v.put("note", note);
             v.put("sync_uuid", assetUuid);
-            v.put("sync_manual_delta", round2(oldManual + delta));
-            db.update("assets", v, "id = ?", new String[]{String.valueOf(id)});
-            if (delta != 0) {
-                ContentValues lv = new ContentValues();
-                lv.put("asset_id", id);
-                lv.put("asset_name", name);
-                lv.put("change_amount", delta);
-                lv.put("balance_before", oldBalance);
-                lv.put("balance_after", newBalance);
-                lv.put("reason", "手动调整余额");
-                lv.put("ref_type", "asset");
-                lv.put("ref_id", id);
-                lv.put("created_at", nowDB());
-                db.insertOrThrow("asset_ledgers", null, lv);
+            if (newPending) {
+                v.put("balance", 0.0);
+                v.put("balance_pending", 1);
+                v.put("sync_opening_balance", 0.0);
+                v.put("sync_manual_delta", 0.0);
+                v.putNull("balance_set_at");
+                db.update("assets", v, "id = ?", new String[]{String.valueOf(id)});
+            } else if (pending || newBalance != oldBalance || oldAnchor.isEmpty()) {
+                // 首次设置余额或手动调整余额：记录当前时刻为锚点，此前明细不再改变余额。
+                v.put("balance", newBalance);
+                v.put("balance_pending", 0);
+                v.put("sync_opening_balance", newBalance);
+                v.put("sync_manual_delta", 0.0);
+                v.put("balance_set_at", nowDB());
+                db.update("assets", v, "id = ?", new String[]{String.valueOf(id)});
+                LedgerRebuild.rebuildAssetLedger(db, id);
+            } else {
+                db.update("assets", v, "id = ?", new String[]{String.valueOf(id)});
             }
             upsertLocalAssetRecord(db, assetUuid);
             db.setTransactionSuccessful();
@@ -560,42 +612,6 @@ public class LocalApi {
             db.endTransaction();
         }
         return assetLedger(db, id);
-    }
-
-    private static void adjustAsset(SQLiteDatabase db, String channel, String kind, double amount, boolean reverse,
-                                    String category, Long refId, String note) throws Exception {
-        long id;
-        String name;
-        double balance;
-        try (Cursor c = db.rawQuery("SELECT id, name, balance FROM assets WHERE name = ?", new String[]{channel})) {
-            if (!c.moveToFirst()) throw new ApiError("资产账户“" + channel + "”不存在，请先在资产台账登记该账户");
-            id = c.getLong(0);
-            name = c.getString(1);
-            balance = c.getDouble(2);
-        }
-        double before = round2(balance);
-        double delta = "income".equals(kind) ? amount : -amount;
-        if (reverse) delta = -delta;
-        delta = round2(delta);
-        double after = round2(before + delta);
-        ContentValues av = new ContentValues();
-        av.put("balance", after);
-        db.update("assets", av, "id = ?", new String[]{String.valueOf(id)});
-        String action = category == null || category.isEmpty() ? ("income".equals(kind) ? "收入记账" : "支出记账") : category;
-        if (note != null && !note.isEmpty()) action = action + "（" + note + "）";
-        if (reverse) action = "撤销" + action;
-        ContentValues lv = new ContentValues();
-        lv.put("asset_id", id);
-        lv.put("asset_name", name);
-        lv.put("change_amount", delta);
-        lv.put("balance_before", before);
-        lv.put("balance_after", after);
-        lv.put("reason", action);
-        lv.put("ref_type", "transaction");
-        if (refId == null) lv.putNull("ref_id");
-        else lv.put("ref_id", refId);
-        lv.put("created_at", nowDB());
-        db.insertOrThrow("asset_ledgers", null, lv);
     }
 
     // ---------- 明细账本 ----------
@@ -616,23 +632,39 @@ public class LocalApi {
         return o;
     }
 
-    private static JSONArray listTransactions(SQLiteDatabase db, String query) throws Exception {
+    private static Object listTransactions(SQLiteDatabase db, String query) throws Exception {
         Map<String, String> q = parseQuery(query);
-        StringBuilder sql = new StringBuilder("SELECT id, kind, category, channel, amount, note, date, COALESCE(time, '') AS time, created_at, sync_uuid FROM transactions WHERE 1=1");
+        StringBuilder where = new StringBuilder(" WHERE 1=1");
+        StringBuilder sql = new StringBuilder("SELECT id, kind, category, channel, amount, note, date, COALESCE(time, '') AS time, created_at, sync_uuid FROM transactions");
         List<String> args = new ArrayList<>();
         String kind = q.get("kind");
         if (kind != null && !kind.isEmpty() && !"all".equals(kind)) {
-            sql.append(" AND kind = ?");
+            where.append(" AND kind = ?");
             args.add(kind);
         }
         String cat = q.get("category");
         if (cat != null && !cat.isEmpty() && !"all".equals(cat)) {
-            sql.append(" AND category = ?");
+            where.append(" AND category = ?");
             args.add(cat);
+        }
+        String channel = q.get("channel");
+        if (channel != null && !channel.isEmpty() && !"all".equals(channel)) {
+            where.append(" AND channel = ?");
+            args.add(channel);
+        }
+        String start = q.get("start");
+        if (start != null && !start.isEmpty()) {
+            where.append(" AND date >= ?");
+            args.add(start);
+        }
+        String end = q.get("end");
+        if (end != null && !end.isEmpty()) {
+            where.append(" AND date <= ?");
+            args.add(end);
         }
         String kw = q.get("keyword");
         if (kw != null && !kw.isEmpty()) {
-            sql.append(" AND (note LIKE ? OR category LIKE ? OR channel LIKE ?)");
+            where.append(" AND (note LIKE ? OR category LIKE ? OR channel LIKE ?)");
             String like = "%" + kw + "%";
             args.add(like);
             args.add(like);
@@ -642,19 +674,56 @@ public class LocalApi {
         String dateKey = q.get("date_key");
         if (period != null && dateKey != null && !dateKey.isEmpty()) {
             if ("month".equals(period)) {
-                sql.append(" AND substr(date, 1, 7) = ?");
+                where.append(" AND substr(date, 1, 7) = ?");
                 args.add(dateKey.length() > 7 ? dateKey.substring(0, 7) : dateKey);
             } else if ("year".equals(period)) {
-                sql.append(" AND substr(date, 1, 4) = ?");
+                where.append(" AND substr(date, 1, 4) = ?");
                 args.add(dateKey.length() > 4 ? dateKey.substring(0, 4) : dateKey);
             }
         }
-        sql.append(" ORDER BY date DESC, COALESCE(time, '') DESC, id DESC");
+        sql.append(where).append(" ORDER BY date DESC, COALESCE(time, '') DESC, id DESC");
+        boolean paged = q.containsKey("page") || q.containsKey("page_size");
+        if (!paged) {
+            JSONArray arr = new JSONArray();
+            try (Cursor c = db.rawQuery(sql.toString(), args.toArray(new String[0]))) {
+                while (c.moveToNext()) arr.put(fillAttachments(db, txJson(c)));
+            }
+            return arr;
+        }
+        int page = 1, pageSize = 50;
+        if (q.containsKey("page")) {
+            try { page = Math.max(1, Integer.parseInt(trim(q.get("page")))); } catch (Exception e) { throw new ApiError("页码参数不合法"); }
+        }
+        int total = 0;
+        double incomeTotal = 0, expenseTotal = 0;
+        try (Cursor c = db.rawQuery("SELECT COUNT(*), " +
+                "COALESCE(SUM(CASE WHEN kind = 'income' THEN amount ELSE 0 END), 0), " +
+                "COALESCE(SUM(CASE WHEN kind = 'expense' THEN amount ELSE 0 END), 0) FROM transactions" + where,
+                args.toArray(new String[0]))) {
+            if (c.moveToFirst()) {
+                total = c.getInt(0);
+                incomeTotal = round2(c.getDouble(1));
+                expenseTotal = round2(c.getDouble(2));
+            }
+        }
+        int totalPages = total <= 0 ? 0 : (total + pageSize - 1) / pageSize;
+        if (page > Math.max(totalPages, 1)) page = Math.max(totalPages, 1);
         JSONArray arr = new JSONArray();
-        try (Cursor c = db.rawQuery(sql.toString(), args.toArray(new String[0]))) {
+        List<String> pageArgs = new ArrayList<>(args);
+        pageArgs.add(String.valueOf(pageSize));
+        pageArgs.add(String.valueOf((page - 1) * pageSize));
+        try (Cursor c = db.rawQuery(sql + " LIMIT ? OFFSET ?", pageArgs.toArray(new String[0]))) {
             while (c.moveToNext()) arr.put(fillAttachments(db, txJson(c)));
         }
-        return arr;
+        JSONObject out = new JSONObject();
+        out.put("items", arr);
+        out.put("total", total);
+        out.put("page", page);
+        out.put("page_size", pageSize);
+        out.put("total_pages", totalPages);
+        out.put("income_total", incomeTotal);
+        out.put("expense_total", expenseTotal);
+        return out;
     }
 
     private static JSONObject getTx(SQLiteDatabase db, long id) throws Exception {
@@ -756,6 +825,7 @@ public class LocalApi {
             v.put("time", txTime);
             v.put("sync_uuid", oldUuid);
             db.update("transactions", v, "id = ?", new String[]{String.valueOf(id)});
+            // 资产流水直接查询明细账本，这里只需校准受影响账户余额。
             LedgerRebuild.rebuildAssetLedgersForNames(db, oldChannel, channel);
             upsertLocalTransactionRecord(db, oldUuid, "upsert");
             db.setTransactionSuccessful();
@@ -823,6 +893,7 @@ public class LocalApi {
                 String category = c.getString(1);
                 String channel = c.getString(2);
                 double amount = c.getDouble(3);
+                if (category == null || category.trim().isEmpty()) category = "未分类";
                 count++;
                 if ("income".equals(kind)) {
                     income += amount;
@@ -913,7 +984,7 @@ public class LocalApi {
     }
 
     static JSONObject buildTxSyncPayload(SQLiteDatabase db, String txUuid) throws Exception {
-        try (Cursor c = db.rawQuery("SELECT kind, category, channel, amount, COALESCE(note, ''), date, COALESCE(time, ''), COALESCE(created_at, ''), sync_uuid FROM transactions WHERE sync_uuid = ? LIMIT 1", new String[]{txUuid})) {
+        try (Cursor c = db.rawQuery("SELECT kind, category, channel, amount, COALESCE(note, ''), date, COALESCE(time, ''), COALESCE(created_at, ''), sync_uuid, COALESCE(external_order_no, '') FROM transactions WHERE sync_uuid = ? LIMIT 1", new String[]{txUuid})) {
             if (!c.moveToFirst()) return null;
             String createdAt = normTime(c.getString(7));
             String txTime = LedgerRebuild.normalizeTimeOfDay(c.getString(6));
@@ -928,6 +999,8 @@ public class LocalApi {
             p.put("date", c.getString(5));
             p.put("time", txTime);
             p.put("created_at", createdAt);
+            String ext = c.getString(9);
+            if (ext != null && !ext.trim().isEmpty()) p.put("external_order_no", ext.trim());
             JSONArray arr = new JSONArray();
             try (Cursor ac = db.rawQuery("SELECT COALESCE(sync_uuid, ''), file_name, COALESCE(mime_type, ''), COALESCE(size, 0), COALESCE(created_at, '') FROM transaction_attachments WHERE transaction_id = (SELECT id FROM transactions WHERE sync_uuid = ?) ORDER BY id", new String[]{txUuid})) {
                 while (ac.moveToNext()) {
@@ -948,7 +1021,7 @@ public class LocalApi {
     }
 
     static JSONObject buildAssetSyncPayload(SQLiteDatabase db, String assetUuid) throws Exception {
-        try (Cursor c = db.rawQuery("SELECT name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), sync_uuid, COALESCE(sync_opening_balance, balance), COALESCE(sync_manual_delta, 0) FROM assets WHERE sync_uuid = ? LIMIT 1", new String[]{assetUuid})) {
+        try (Cursor c = db.rawQuery("SELECT name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), sync_uuid, COALESCE(sync_opening_balance, balance), COALESCE(sync_manual_delta, 0), COALESCE(balance_pending, 0), COALESCE(balance_set_at, '') FROM assets WHERE sync_uuid = ? LIMIT 1", new String[]{assetUuid})) {
             if (!c.moveToFirst()) return null;
             JSONObject p = new JSONObject();
             p.put("sync_uuid", assetUuid);
@@ -957,8 +1030,11 @@ public class LocalApi {
             p.put("balance", round2(c.getDouble(2)));
             p.put("note", c.getString(3));
             p.put("created_at", normTime(c.getString(4)));
-            p.put("opening_balance", round2(c.getDouble(6)));
-            p.put("manual_delta", round2(c.getDouble(7)));
+            p.put("opening_balance", round2(c.getDouble(6) + c.getDouble(7)));
+            p.put("manual_delta", 0.0);
+            p.put("balance_pending", c.getInt(8) != 0);
+            String setAt = LedgerRebuild.normalizeAnchor(c.getString(9));
+            if (!setAt.isEmpty()) p.put("balance_set_at", setAt);
             return p;
         }
     }
@@ -1102,24 +1178,50 @@ public class LocalApi {
         }
     }
 
+    /** 刷新已同步记录的载荷，避免历史基线载荷（如缺少交易订单号/旧余额）在下次同步中被误判为冲突。 */
+    static void refreshSyncedRecordPayloads(SQLiteDatabase db) {
+        List<Object[]> updates = new ArrayList<>();
+        try (Cursor c = db.rawQuery("SELECT entity_type, entity_uuid, payload_json FROM sync_records WHERE pending = 0 AND action = 'upsert' AND entity_type IN ('transaction','asset')", null)) {
+            while (c.moveToNext()) {
+                String type = c.getString(0);
+                String uuid = c.getString(1);
+                String old = c.getString(2);
+                try {
+                    JSONObject p = "transaction".equals(type) ? buildTxSyncPayload(db, uuid) : buildAssetSyncPayload(db, uuid);
+                    if (p != null && !p.toString().equals(old)) {
+                        updates.add(new Object[]{type, uuid, p.toString()});
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        for (Object[] u : updates) {
+            ContentValues v = new ContentValues();
+            v.put("payload_json", (String) u[2]);
+            db.update("sync_records", v, "entity_type = ? AND entity_uuid = ? AND pending = 0", new String[]{(String) u[0], (String) u[1]});
+        }
+    }
+
     static JSONArray exportSyncRecords(Context ctx) throws Exception {
         JSONArray arr = new JSONArray();
-        try (SQLiteDatabase db = open(ctx);
-             Cursor c = db.rawQuery("SELECT entity_type, entity_uuid, action, op_uuid, payload_json, pending, COALESCE(updated_at, '') FROM sync_records ORDER BY entity_type, entity_uuid", null)) {
-            while (c.moveToNext()) {
-                JSONObject o = new JSONObject();
-                o.put("entity_type", c.getString(0));
-                o.put("entity_uuid", c.getString(1));
-                o.put("action", c.getString(2));
-                o.put("op_uuid", c.getString(3));
-                try {
-                    o.put("payload", new JSONObject(c.getString(4)));
-                } catch (Exception e) {
-                    o.put("payload", new JSONObject());
+        try (SQLiteDatabase db = open(ctx)) {
+            refreshSyncedRecordPayloads(db);
+            try (Cursor c = db.rawQuery("SELECT entity_type, entity_uuid, action, op_uuid, payload_json, pending, COALESCE(updated_at, '') FROM sync_records ORDER BY entity_type, entity_uuid", null)) {
+                while (c.moveToNext()) {
+                    JSONObject o = new JSONObject();
+                    o.put("entity_type", c.getString(0));
+                    o.put("entity_uuid", c.getString(1));
+                    o.put("action", c.getString(2));
+                    o.put("op_uuid", c.getString(3));
+                    try {
+                        o.put("payload", new JSONObject(c.getString(4)));
+                    } catch (Exception e) {
+                        o.put("payload", new JSONObject());
+                    }
+                    o.put("pending", c.getInt(5) != 0);
+                    o.put("updated_at", c.getString(6));
+                    arr.put(o);
                 }
-                o.put("pending", c.getInt(5) != 0);
-                o.put("updated_at", c.getString(6));
-                arr.put(o);
             }
         }
         return arr;
@@ -1150,37 +1252,26 @@ public class LocalApi {
         return arr;
     }
 
-    static void insertLedgerAndroid(SQLiteDatabase db, long assetId, String assetName, double change, double before, double after, String reason, String refType, Long refId) {
-        ContentValues lv = new ContentValues();
-        lv.put("asset_id", assetId);
-        lv.put("asset_name", assetName);
-        lv.put("change_amount", round2(change));
-        lv.put("balance_before", round2(before));
-        lv.put("balance_after", round2(after));
-        lv.put("reason", reason == null ? "" : reason);
-        lv.put("ref_type", refType == null ? "" : refType);
-        if (refId == null) lv.putNull("ref_id"); else lv.put("ref_id", refId);
-        lv.put("created_at", nowDB());
-        db.insertOrThrow("asset_ledgers", null, lv);
-    }
-
-    static void adjustAssetLedgerAndroid(SQLiteDatabase db, String channel, double delta, String reason, String refType, Long refId) throws Exception {
+    /** 将转账/还款本金并入资产期初基准并校准余额；资产流水只展示明细账本，不再生成独立流水行。 */
+    static void adjustAssetOpeningAndroid(SQLiteDatabase db, String channel, double delta) throws Exception {
         long id;
-        String name;
         double balance;
-        try (Cursor c = db.rawQuery("SELECT id, name, balance FROM assets WHERE name = ?", new String[]{channel})) {
+        boolean hasOpening;
+        double opening;
+        try (Cursor c = db.rawQuery("SELECT id, balance, sync_opening_balance FROM assets WHERE name = ?", new String[]{channel})) {
             if (!c.moveToFirst()) throw new ApiError("资产账户“" + channel + "”不存在");
             id = c.getLong(0);
-            name = c.getString(1);
-            balance = c.getDouble(2);
+            balance = c.getDouble(1);
+            hasOpening = !c.isNull(2);
+            opening = hasOpening ? c.getDouble(2) : balance;
         }
-        double before = round2(balance);
         delta = round2(delta);
-        double after = round2(before + delta);
         ContentValues av = new ContentValues();
-        av.put("balance", after);
+        av.put("balance", round2(round2(balance) + delta));
+        av.put("sync_opening_balance", round2(round2(opening) + delta));
+        av.put("sync_manual_delta", 0.0);
         db.update("assets", av, "id = ?", new String[]{String.valueOf(id)});
-        insertLedgerAndroid(db, id, name, delta, before, after, reason, refType, refId);
+        LedgerRebuild.rebuildAssetLedger(db, id);
     }
 
     static void reconcileRemoteAttachmentsAndroid(Context ctx, SQLiteDatabase db, long txId, JSONArray atts, List<File> cleanup) throws Exception {
@@ -1278,6 +1369,12 @@ public class LocalApi {
         try (Cursor c = db.rawQuery("SELECT id FROM transactions WHERE sync_uuid = ? LIMIT 1", new String[]{txUuid})) {
             if (c.moveToFirst()) id = c.getLong(0);
         }
+        String ext = p.has("external_order_no") ? trim(p.optString("external_order_no")) : "";
+        if (!ext.isEmpty()) {
+            try (Cursor c = db.rawQuery("SELECT id FROM transactions WHERE external_order_no = ? AND sync_uuid != ? LIMIT 1", new String[]{ext, txUuid})) {
+                if (c.moveToFirst()) throw new ApiError("交易订单号已存在：" + ext);
+            }
+        }
         if (id < 0) {
             ContentValues v = new ContentValues();
             v.put("kind", kind);
@@ -1290,6 +1387,7 @@ public class LocalApi {
             v.put("created_at", created);
             v.put("sync_uuid", txUuid);
             v.put("sync_derived", 0);
+            if (!ext.isEmpty()) v.put("external_order_no", ext);
             id = db.insertOrThrow("transactions", null, v);
         } else {
             ContentValues v = new ContentValues();
@@ -1300,6 +1398,7 @@ public class LocalApi {
             v.put("note", note);
             v.put("date", date);
             v.put("time", txTime);
+            if (!ext.isEmpty()) v.put("external_order_no", ext);
             db.update("transactions", v, "id = ?", new String[]{String.valueOf(id)});
         }
         reconcileRemoteAttachmentsAndroid(ctx, db, id, p.optJSONArray("attachments"), cleanup);
@@ -1320,7 +1419,6 @@ public class LocalApi {
                 if (c.moveToFirst()) used = c.getInt(0);
             }
             if (used > 0) return;
-            db.delete("asset_ledgers", "asset_id = ?", new String[]{String.valueOf(id)});
             db.delete("assets", "id = ?", new String[]{String.valueOf(id)});
             return;
         }
@@ -1334,12 +1432,17 @@ public class LocalApi {
         String created = normTime(p.optString("created_at", ""));
         double opening = round2(p.has("opening_balance") ? toDouble(p.opt("opening_balance"), toDouble(p.opt("balance"), 0)) : toDouble(p.opt("balance"), 0));
         double manual = round2(toDouble(p.opt("manual_delta"), 0));
+        double base = round2(opening + manual);
         long id = -1;
         String oldName = "";
-        double oldManual = 0;
-        try (Cursor c = db.rawQuery("SELECT id, name, COALESCE(sync_manual_delta, 0) FROM assets WHERE sync_uuid = ? LIMIT 1", new String[]{assetUuid})) {
-            if (c.moveToFirst()) { id = c.getLong(0); oldName = c.getString(1); oldManual = round2(c.getDouble(2)); }
+        boolean oldPending = false;
+        try (Cursor c = db.rawQuery("SELECT id, name, COALESCE(balance_pending, 0) FROM assets WHERE sync_uuid = ? LIMIT 1", new String[]{assetUuid})) {
+            if (c.moveToFirst()) { id = c.getLong(0); oldName = c.getString(1); oldPending = c.getInt(2) != 0; }
         }
+        boolean pending = p.has("balance_pending") ? p.optBoolean("balance_pending", false) : oldPending;
+        boolean pendingCleared = oldPending && !pending;
+        String anchor = LedgerRebuild.normalizeAnchor(p.optString("balance_set_at", ""));
+        if (!pending && anchor.isEmpty()) anchor = nowDB();
         if (id < 0) {
             try (Cursor c = db.rawQuery("SELECT 1 FROM assets WHERE name = ?", new String[]{name})) {
                 if (c.moveToFirst()) throw new ApiError("资产账户名称已存在：" + name);
@@ -1347,17 +1450,17 @@ public class LocalApi {
             ContentValues v = new ContentValues();
             v.put("name", name);
             v.put("kind", kind);
-            v.put("balance", round2(opening + manual));
+            v.put("balance", pending ? 0.0 : base);
             v.put("note", note);
             v.put("created_at", created);
             v.put("sync_uuid", assetUuid);
-            v.put("sync_opening_balance", opening);
-            v.put("sync_manual_delta", manual);
+            v.put("sync_opening_balance", pending ? 0.0 : base);
+            v.put("sync_manual_delta", 0.0);
+            v.put("balance_pending", pending ? 1 : 0);
+            if (pending) v.putNull("balance_set_at");
+            else v.put("balance_set_at", anchor);
             id = db.insertOrThrow("assets", null, v);
-            insertLedgerAndroid(db, id, name, opening, 0.0, opening, "登记资产初始余额", "asset", id);
-            if (manual != 0) {
-                insertLedgerAndroid(db, id, name, manual, opening, round2(opening + manual), "手动调整余额", "asset", id);
-            }
+            if (!pending) LedgerRebuild.rebuildAssetLedger(db, id);
             return;
         }
         if (!oldName.equals(name)) {
@@ -1369,31 +1472,26 @@ public class LocalApi {
         v.put("name", name);
         v.put("kind", kind);
         v.put("note", note);
-        v.put("sync_opening_balance", opening);
-        v.put("sync_manual_delta", manual);
+        v.put("sync_opening_balance", pending ? 0.0 : base);
+        v.put("sync_manual_delta", 0.0);
+        v.put("balance_pending", pending ? 1 : 0);
+        if (pending) {
+            v.put("balance", 0.0);
+            v.putNull("balance_set_at");
+        } else if (pendingCleared) {
+            v.put("balance", base);
+            v.put("balance_set_at", anchor);
+        } else {
+            v.put("balance_set_at", anchor);
+        }
         db.update("assets", v, "id = ?", new String[]{String.valueOf(id)});
         if (!oldName.equals(name)) {
             ContentValues tv = new ContentValues();
             tv.put("channel", name);
             db.update("transactions", tv, "channel = ?", new String[]{oldName});
-            ContentValues lv = new ContentValues();
-            lv.put("asset_name", name);
-            db.update("asset_ledgers", lv, "asset_id = ?", new String[]{String.valueOf(id)});
             renameTxPayloadChannels(db, oldName, name);
         }
-        double delta = round2(manual - oldManual);
-        if (delta != 0) {
-            double balance = 0;
-            try (Cursor c = db.rawQuery("SELECT balance FROM assets WHERE id = ?", new String[]{String.valueOf(id)})) {
-                if (c.moveToFirst()) balance = c.getDouble(0);
-            }
-            double before = round2(balance);
-            double after = round2(before + delta);
-            ContentValues bv = new ContentValues();
-            bv.put("balance", after);
-            db.update("assets", bv, "id = ?", new String[]{String.valueOf(id)});
-            insertLedgerAndroid(db, id, name, delta, before, after, "手动调整余额", "asset", id);
-        }
+        if (!pending) LedgerRebuild.rebuildAssetLedger(db, id);
     }
 
     static void applyRemoteTransferAndroid(SQLiteDatabase db, JSONObject rec, List<File> cleanup) throws Exception {
@@ -1449,11 +1547,12 @@ public class LocalApi {
                 tv.put("sync_uuid", feeTxUuid);
                 tv.put("sync_derived", 1);
                 feeId = db.insertOrThrow("transactions", null, tv);
-                adjustAssetLedgerAndroid(db, source, -fee, feeReason, refType + "_fee", feeId);
             }
         }
-        adjustAssetLedgerAndroid(db, source, -amount, reasonOut, refType, null);
-        adjustAssetLedgerAndroid(db, target, amount, reasonIn, refType, null);
+        // 本金不进入明细账本，折入资产期初基准以保留余额影响。
+        adjustAssetOpeningAndroid(db, source, -amount);
+        adjustAssetOpeningAndroid(db, target, amount);
+        if (fee > 0) LedgerRebuild.rebuildAssetLedgerByName(db, source);
     }
 
     static void applyRemoteRecordAndroid(Context ctx, SQLiteDatabase db, JSONObject rec, List<File> cleanup) throws Exception {
@@ -1473,12 +1572,24 @@ public class LocalApi {
                 String su = a.optString("sync_uuid", "");
                 if (su.isEmpty()) continue;
                 ContentValues v = new ContentValues();
+                boolean pending = a.has("balance_pending") && a.optBoolean("balance_pending", false);
+                String anchor = LedgerRebuild.normalizeAnchor(a.optString("balance_set_at", ""));
+                if (!pending && anchor.isEmpty()) anchor = nowDB();
                 v.put("name", a.optString("name"));
                 v.put("kind", a.optString("kind"));
-                v.put("balance", round2(a.optDouble("balance", 0)));
                 v.put("note", a.optString("note", ""));
-                v.put("sync_opening_balance", round2(a.optDouble("opening_balance", a.optDouble("balance", 0))));
-                v.put("sync_manual_delta", round2(a.optDouble("manual_delta", 0)));
+                if (pending) {
+                    v.put("balance", 0.0);
+                    v.put("sync_opening_balance", 0.0);
+                    v.put("balance_pending", 1);
+                    v.putNull("balance_set_at");
+                } else {
+                    v.put("balance", round2(a.optDouble("balance", 0)));
+                    v.put("sync_opening_balance", round2(a.optDouble("opening_balance", a.optDouble("balance", 0)) + a.optDouble("manual_delta", 0)));
+                    v.put("balance_pending", 0);
+                    v.put("balance_set_at", anchor);
+                }
+                v.put("sync_manual_delta", 0.0);
                 String created = normTime(a.optString("created_at", ""));
                 int updated = db.update("assets", v, "sync_uuid = ?", new String[]{su});
                 if (updated == 0) {
@@ -1500,40 +1611,8 @@ public class LocalApi {
                 }
             }
         }
-        JSONArray ledgers = auth.optJSONArray("asset_ledgers");
-        db.delete("asset_ledgers", null, null);
-        if (ledgers != null) {
-            for (int i = 0; i < ledgers.length(); i++) {
-                JSONObject l = ledgers.optJSONObject(i);
-                if (l == null) continue;
-                long assetId = -1;
-                String su = l.optString("asset_sync_uuid", "");
-                if (!su.isEmpty()) {
-                    try (Cursor c = db.rawQuery("SELECT id FROM assets WHERE sync_uuid = ? LIMIT 1", new String[]{su})) {
-                        if (c.moveToFirst()) assetId = c.getLong(0);
-                    }
-                }
-                String assetName = l.optString("asset_name", "");
-                if (assetId < 0 && !assetName.isEmpty()) {
-                    try (Cursor c = db.rawQuery("SELECT id FROM assets WHERE name = ? LIMIT 1", new String[]{assetName})) {
-                        if (c.moveToFirst()) assetId = c.getLong(0);
-                    }
-                }
-                if (assetId < 0) continue;
-                ContentValues v = new ContentValues();
-                v.put("asset_id", assetId);
-                v.put("asset_name", assetName);
-                v.put("change_amount", round2(l.optDouble("change_amount", 0)));
-                v.put("balance_before", round2(l.optDouble("balance_before", 0)));
-                v.put("balance_after", round2(l.optDouble("balance_after", 0)));
-                v.put("reason", l.optString("reason", ""));
-                v.put("ref_type", l.optString("ref_type", ""));
-                if (l.isNull("ref_id") || l.opt("ref_id") == null) v.putNull("ref_id");
-                else v.put("ref_id", l.optLong("ref_id"));
-                v.put("created_at", l.optString("created_at", "").replace('T', ' '));
-                db.insertOrThrow("asset_ledgers", null, v);
-            }
-        }
+        // 资产流水不同步：由同步到的资产账户与明细在目标终端统一重算。
+        LedgerRebuild.rebuildAllAssetLedgers(db);
         JSONArray ec = auth.optJSONArray("expense_categories");
         if (ec != null && ec.length() > 0) setMeta(db, "expense_categories", cleanList(ec).toString());
         JSONArray ic = auth.optJSONArray("income_categories");
@@ -1757,7 +1836,7 @@ public class LocalApi {
             snap.put("transactions", txns);
 
             JSONArray assets = new JSONArray();
-            try (Cursor c = db.rawQuery("SELECT name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, '') FROM assets ORDER BY id", null)) {
+            try (Cursor c = db.rawQuery("SELECT name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, ''), COALESCE(sync_opening_balance, balance), COALESCE(sync_manual_delta, 0), COALESCE(balance_pending, 0), COALESCE(balance_set_at, '') FROM assets ORDER BY id", null)) {
                 while (c.moveToNext()) {
                     JSONObject a = new JSONObject();
                     a.put("name", c.getString(0));
@@ -1766,29 +1845,15 @@ public class LocalApi {
                     a.put("note", c.getString(3));
                     a.put("created_at", c.getString(4));
                     a.put("sync_uuid", c.getString(5));
+                    a.put("opening_balance", round2(c.getDouble(6) + c.getDouble(7)));
+                    a.put("manual_delta", 0.0);
+                    a.put("balance_pending", c.getInt(8) != 0);
+                    String setAt = LedgerRebuild.normalizeAnchor(c.getString(9));
+                    if (!setAt.isEmpty()) a.put("balance_set_at", setAt);
                     assets.put(a);
                 }
             }
             snap.put("assets", assets);
-
-            JSONArray ledgers = new JSONArray();
-            try (Cursor c = db.rawQuery("SELECT asset_id, asset_name, change_amount, balance_before, balance_after, COALESCE(reason, ''), COALESCE(ref_type, ''), ref_id, COALESCE(created_at, '') FROM asset_ledgers ORDER BY asset_id, id", null)) {
-                while (c.moveToNext()) {
-                    JSONObject l = new JSONObject();
-                    l.put("asset_id", c.getLong(0));
-                    l.put("asset_name", c.getString(1));
-                    l.put("change_amount", round2(c.getDouble(2)));
-                    l.put("balance_before", round2(c.getDouble(3)));
-                    l.put("balance_after", round2(c.getDouble(4)));
-                    l.put("reason", c.getString(5));
-                    l.put("ref_type", c.getString(6));
-                    if (c.isNull(7)) l.put("ref_id", JSONObject.NULL);
-                    else l.put("ref_id", c.getLong(7));
-                    l.put("created_at", c.getString(8));
-                    ledgers.put(l);
-                }
-            }
-            snap.put("asset_ledgers", ledgers);
 
             String ec = getMeta(db, "expense_categories");
             String ic = getMeta(db, "income_categories");
@@ -2116,7 +2181,6 @@ public class LocalApi {
             try {
                 db.delete("transaction_attachments", null, null);
                 db.delete("transactions", null, null);
-                db.delete("asset_ledgers", null, null);
                 db.delete("assets", null, null);
                 // 以 PC 端快照为准全量覆盖：连同待同步/失败队列一起清空，避免旧事件再次回推造成重复。
                 db.delete("sync_queue", null, null);
@@ -2124,41 +2188,32 @@ public class LocalApi {
                 db.delete("sync_conflicts", null, null);
 
                 JSONArray assets = snap.optJSONArray("assets");
-                Map<String, Long> nameToId = new TreeMap<>();
                 if (assets != null) {
                     for (int i = 0; i < assets.length(); i++) {
                         JSONObject a = assets.getJSONObject(i);
                         ContentValues v = new ContentValues();
+                        boolean pending = a.has("balance_pending") && a.optBoolean("balance_pending", false);
+                        String anchor = LedgerRebuild.normalizeAnchor(a.optString("balance_set_at", ""));
+                        if (!pending && anchor.isEmpty()) anchor = nowDB();
                         v.put("name", a.optString("name"));
                         v.put("kind", a.optString("kind", inferAssetKind(a.optString("name"))));
-                        v.put("balance", round2(a.optDouble("balance", 0)));
                         v.put("note", a.optString("note", ""));
                         v.put("created_at", a.optString("created_at", ""));
                         String su = a.optString("sync_uuid", "");
                         v.put("sync_uuid", su);
-                        long id = db.insertOrThrow("assets", null, v);
-                        nameToId.put(a.optString("name"), id);
-                    }
-                }
-
-                JSONArray ledgers = snap.optJSONArray("asset_ledgers");
-                if (ledgers != null) {
-                    for (int i = 0; i < ledgers.length(); i++) {
-                        JSONObject l = ledgers.getJSONObject(i);
-                        String assetName = l.optString("asset_name");
-                        Long assetId = nameToId.get(assetName);
-                        ContentValues v = new ContentValues();
-                        v.put("asset_id", assetId == null ? l.optLong("asset_id") : assetId);
-                        v.put("asset_name", assetName);
-                        v.put("change_amount", round2(l.optDouble("change_amount", 0)));
-                        v.put("balance_before", round2(l.optDouble("balance_before", 0)));
-                        v.put("balance_after", round2(l.optDouble("balance_after", 0)));
-                        v.put("reason", l.optString("reason", ""));
-                        v.put("ref_type", l.optString("ref_type", ""));
-                        if (l.isNull("ref_id") || l.opt("ref_id") == null) v.putNull("ref_id");
-                        else v.put("ref_id", l.optLong("ref_id"));
-                        v.put("created_at", l.optString("created_at", ""));
-                        db.insertOrThrow("asset_ledgers", null, v);
+                        v.put("sync_manual_delta", 0.0);
+                        if (pending) {
+                            v.put("balance", 0.0);
+                            v.put("sync_opening_balance", 0.0);
+                            v.put("balance_pending", 1);
+                            v.putNull("balance_set_at");
+                        } else {
+                            v.put("balance", round2(a.optDouble("balance", 0)));
+                            v.put("sync_opening_balance", round2(a.optDouble("opening_balance", a.optDouble("balance", 0)) + a.optDouble("manual_delta", 0)));
+                            v.put("balance_pending", 0);
+                            v.put("balance_set_at", anchor);
+                        }
+                        db.insertOrThrow("assets", null, v);
                     }
                 }
 
@@ -2185,7 +2240,8 @@ public class LocalApi {
                         if (!su.isEmpty()) txIdBySyncUuid.put(su, id);
                     }
                 }
-                // 以明细记账时间校准 PC 快照中的资产流水链，确保补记/改时间后的余额一致。
+                // 资产流水不随快照同步：按资产账户与明细记账时间重算完整流水链与余额。
+                LedgerRebuild.fillMissingOpeningBalances(db);
                 LedgerRebuild.rebuildAllAssetLedgers(db);
 
                 // 恢复 PC 端附件元数据：优先复用本地已有的同 uuid 文件，新附件使用确定性文件名。

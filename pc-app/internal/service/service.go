@@ -122,6 +122,14 @@ func New(paths config.Paths, logger *config.Logger) (*Service, error) {
 		return nil, err
 	}
 	s.seedSyncBaseline()
+	if err := s.migrateAssetLedgerBaseV1(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := s.migrateBalanceAnchorV1(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if s.Cfg.Get().SyncEnabled {
 		port := s.Cfg.Get().SyncPort
 		if port == 0 {

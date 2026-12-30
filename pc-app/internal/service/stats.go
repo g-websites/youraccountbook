@@ -2,6 +2,7 @@ package service
 
 import (
 	"sort"
+	"strings"
 	"time"
 
 	"accountbook/internal/models"
@@ -98,6 +99,9 @@ func (s *Service) Stats(period, dateKey string) (*models.StatsOut, error) {
 		var amount float64
 		if err := rows.Scan(&kind, &category, &channel, &amount); err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(category) == "" {
+			category = "未分类"
 		}
 		out.Count++
 		if kind == "income" {

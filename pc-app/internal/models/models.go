@@ -40,6 +40,17 @@ type TransactionOut struct {
 	Attachments []AttachmentOut `json:"attachments"`
 }
 
+// TransactionPageOut 是明细账本分页查询结果。
+type TransactionPageOut struct {
+	Items        []TransactionOut `json:"items"`
+	Total        int              `json:"total"`
+	Page         int              `json:"page"`
+	PageSize     int              `json:"page_size"`
+	TotalPages   int              `json:"total_pages"`
+	IncomeTotal  float64          `json:"income_total"`
+	ExpenseTotal float64          `json:"expense_total"`
+}
+
 // AttachmentOut 是明细账本的单条附件元数据（文件本身保存在 data/attachments 目录）。
 type AttachmentOut struct {
 	ID            int64  `json:"id"`
@@ -78,13 +89,15 @@ type Asset struct {
 	CreatedAt      string
 	SyncUUID       string
 	BalancePending bool
+	BalanceSetAt   string
 }
 
 type AssetIn struct {
-	Name    string  `json:"name"`
-	Kind    string  `json:"kind"`
-	Balance float64 `json:"balance"`
-	Note    string  `json:"note"`
+	Name           string  `json:"name"`
+	Kind           string  `json:"kind"`
+	Balance        float64 `json:"balance"`
+	Note           string  `json:"note"`
+	BalancePending bool    `json:"balance_pending"`
 }
 
 type AssetOut struct {
@@ -95,6 +108,7 @@ type AssetOut struct {
 	ID             int64   `json:"id"`
 	CreatedAt      string  `json:"created_at"`
 	BalancePending bool    `json:"balance_pending"`
+	BalanceSetAt   string  `json:"balance_set_at,omitempty"`
 }
 
 type AssetLedger struct {
@@ -111,16 +125,24 @@ type AssetLedger struct {
 }
 
 type AssetLedgerOut struct {
-	ID            int64   `json:"id"`
-	AssetID       int64   `json:"asset_id"`
-	AssetName     string  `json:"asset_name"`
-	ChangeAmount  float64 `json:"change_amount"`
-	BalanceBefore float64 `json:"balance_before"`
-	BalanceAfter  float64 `json:"balance_after"`
-	Reason        string  `json:"reason"`
-	RefType       string  `json:"ref_type"`
-	RefID         *int64  `json:"ref_id"`
-	CreatedAt     string  `json:"created_at"`
+	ID           int64   `json:"id"`
+	AssetID      int64   `json:"asset_id"`
+	AssetName    string  `json:"asset_name"`
+	ChangeAmount float64 `json:"change_amount"`
+	Reason       string  `json:"reason"`
+	RefType      string  `json:"ref_type"`
+	RefID        *int64  `json:"ref_id"`
+	CreatedAt    string  `json:"created_at"`
+}
+
+// AssetLedgerPageOut 是资产流水分页查询结果。
+type AssetLedgerPageOut struct {
+	Items       []AssetLedgerOut `json:"items"`
+	Total       int              `json:"total"`
+	Page        int              `json:"page"`
+	PageSize    int              `json:"page_size"`
+	TotalPages  int              `json:"total_pages"`
+	ChangeTotal float64          `json:"change_total"`
 }
 
 // ---------- 平台账户备忘 ----------

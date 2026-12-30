@@ -1,22 +1,19 @@
 package com.xiaoxiao.accountbook;
 
 import android.database.Cursor;
+import android.database.SQLException;
 import android.database.sqlite.SQLiteDatabase;
 
 import org.json.JSONObject;
 
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
 
 /**
- * 按明细的记账日期 + 时分秒统一重建资产流水：
- * 保留初始余额、手动调整、转账/还款本金等非明细流水，清理旧明细流水（含历史撤销行），
- * 再按事件时间升序重新串联 balance_before / balance_after 并回写资产余额。
+ * 资产余额校准工具：
+ * 资产流水直接查询明细账本（transactions），不再维护 asset_ledgers 表。
+ * 这里只根据资产期初基准与明细净变动校准 assets.balance。
  */
 final class LedgerRebuild {
 
@@ -55,159 +52,77 @@ final class LedgerRebuild {
         return trim(date) + " " + t;
     }
 
-    private static boolean isTransactionLedgerRef(String refType) {
-        String r = trim(refType).toLowerCase(Locale.US);
-        return "transaction".equals(r) || "transfer_fee".equals(r) || "repayment_fee".equals(r) || "sync_fee".equals(r);
+    static String normalizeAnchor(String s) {
+        s = trim(s).replace('T', ' ');
+        if (s.isEmpty()) return "";
+        if (s.length() >= 19) return s.substring(0, 19);
+        return s;
     }
 
-    private static String normalizeLedgerTimestamp(String v) {
-        v = trim(v).replace('T', ' ');
-        if (v.length() >= 19) return v.substring(0, 19);
-        if (v.length() == 16) return v + ":00";
-        if (v.length() == 10) return v + " 00:00:00";
-        return v;
+    /** 只统计记账时间严格晚于 anchor 的明细净变动；设置余额之前的明细不改变余额。 */
+    private static double transactionNetAfter(SQLiteDatabase db, String assetName, String anchor) {
+        double net = 0.0;
+        try (Cursor c = db.rawQuery("SELECT kind, amount, date, COALESCE(time, ''), COALESCE(created_at, '') FROM transactions WHERE channel = ?", new String[]{assetName})) {
+            while (c.moveToNext()) {
+                String occurred = normalizeAnchor(txOccurredAt(c.getString(2), c.getString(3), c.getString(4)));
+                if (occurred.compareTo(anchor) <= 0) continue;
+                double amt = LocalApi.round2(c.getDouble(1));
+                net = LocalApi.round2(net + ("income".equals(c.getString(0)) ? amt : -amt));
+            }
+        }
+        return net;
     }
 
-    private static String reasonKey(long id, double delta) {
-        return id + "|" + String.format(Locale.US, "%.2f", LocalApi.round2(delta));
-    }
-
-    private static class LedgerEvent {
-        String time;
-        int priority;
-        long seq;
-        long preservedId;
-        long txId;
-        double change;
-        String reason;
-    }
-
+    /** 按余额锚点及锚点之后的明细账本重新计算 assets.balance。 */
     static void rebuildAssetLedger(SQLiteDatabase db, long assetID) throws Exception {
         String assetName;
-        String assetCreated;
         double assetBalance;
-        try (Cursor c = db.rawQuery("SELECT name, balance, COALESCE(created_at, '') FROM assets WHERE id = ?", new String[]{String.valueOf(assetID)})) {
+        int pending;
+        boolean hasOpening;
+        double opening;
+        String anchor;
+        try (Cursor c = db.rawQuery("SELECT name, balance, COALESCE(balance_pending, 0), sync_opening_balance, balance_set_at FROM assets WHERE id = ?", new String[]{String.valueOf(assetID)})) {
             if (!c.moveToFirst()) return;
             assetName = c.getString(0);
             assetBalance = c.getDouble(1);
-            assetCreated = c.getString(2);
+            pending = c.getInt(2);
+            hasOpening = !c.isNull(3);
+            opening = hasOpening ? c.getDouble(3) : 0.0;
+            anchor = c.isNull(4) ? "" : normalizeAnchor(c.getString(4));
         }
-
-        Map<String, String> oldReason = new HashMap<>();
-        List<LedgerEvent> events = new ArrayList<>();
-        List<Long> deleteIds = new ArrayList<>();
-        try (Cursor c = db.rawQuery("SELECT id, COALESCE(ref_type, ''), ref_id, change_amount, COALESCE(reason, ''), COALESCE(created_at, '') FROM asset_ledgers WHERE asset_id = ? ORDER BY id", new String[]{String.valueOf(assetID)})) {
-            while (c.moveToNext()) {
-                long id = c.getLong(0);
-                String refType = c.getString(1);
-                boolean hasRef = !c.isNull(2);
-                long refId = hasRef ? c.getLong(2) : 0;
-                double change = LocalApi.round2(c.getDouble(3));
-                String reason = c.getString(4);
-                String createdAt = c.getString(5);
-                if (isTransactionLedgerRef(refType)) {
-                    if (hasRef) oldReason.put(reasonKey(refId, change), reason);
-                    deleteIds.add(id);
-                    continue;
-                }
-                String evTime = normalizeLedgerTimestamp(createdAt);
-                if (evTime.isEmpty()) evTime = normalizeLedgerTimestamp(assetCreated);
-                int priority = reason.contains("初始余额") ? 0 : 2;
-                LedgerEvent ev = new LedgerEvent();
-                ev.time = evTime;
-                ev.priority = priority;
-                ev.seq = id;
-                ev.preservedId = id;
-                ev.change = change;
-                ev.reason = reason;
-                events.add(ev);
-            }
-        }
-        for (Long id : deleteIds) {
-            db.delete("asset_ledgers", "id = ?", new String[]{String.valueOf(id)});
-        }
-
-        try (Cursor c = db.rawQuery(
-                "SELECT id, kind, amount, category, COALESCE(note, ''), date, COALESCE(time, ''), COALESCE(created_at, ''), COALESCE(sync_derived, 0) " +
-                        "FROM transactions WHERE channel = ? ORDER BY date, COALESCE(time, ''), id", new String[]{assetName})) {
-            while (c.moveToNext()) {
-                long id = c.getLong(0);
-                String kind = c.getString(1);
-                double amount = LocalApi.round2(c.getDouble(2));
-                String category = c.getString(3);
-                String note = c.getString(4);
-                String date = c.getString(5);
-                String txTime = c.getString(6);
-                String createdAt = c.getString(7);
-                int derived = c.getInt(8);
-                double change = LocalApi.round2("income".equals(kind) ? amount : -amount);
-                String reason = oldReason.get(reasonKey(id, change));
-                if (reason == null || trim(reason).isEmpty()) {
-                    if (derived != 0 && !trim(note).isEmpty()) {
-                        reason = note;
-                    } else {
-                        reason = category == null ? "" : category;
-                        if (!trim(note).isEmpty()) reason = reason + "（" + note + "）";
-                        if (trim(reason).isEmpty()) reason = "income".equals(kind) ? "收入记账" : "支出记账";
-                    }
-                }
-                LedgerEvent ev = new LedgerEvent();
-                ev.time = txOccurredAt(date, txTime, createdAt);
-                ev.priority = 1;
-                ev.seq = id;
-                ev.txId = id;
-                ev.change = change;
-                ev.reason = reason;
-                events.add(ev);
-            }
-        }
-
-        Collections.sort(events, new Comparator<LedgerEvent>() {
-            @Override
-            public int compare(LedgerEvent a, LedgerEvent b) {
-                // 初始余额是流水链起点，始终排在最前（补记更早时间的明细也不改变这一点）。
-                if (a.priority == 0 || b.priority == 0) {
-                    if (a.priority != b.priority) return Integer.compare(a.priority, b.priority);
-                    return Long.compare(a.seq, b.seq);
-                }
-                int c = a.time.compareTo(b.time);
-                if (c != 0) return c;
-                c = Integer.compare(a.priority, b.priority);
-                if (c != 0) return c;
-                return Long.compare(a.seq, b.seq);
-            }
-        });
-
-        double running = 0.0;
-        for (LedgerEvent ev : events) {
-            double before = LocalApi.round2(running);
-            double after = LocalApi.round2(running + ev.change);
-            running = after;
-            if (ev.preservedId > 0) {
-                android.content.ContentValues uv = new android.content.ContentValues();
-                uv.put("asset_name", assetName);
-                uv.put("balance_before", before);
-                uv.put("balance_after", after);
-                db.update("asset_ledgers", uv, "id = ?", new String[]{String.valueOf(ev.preservedId)});
-                continue;
-            }
-            android.content.ContentValues lv = new android.content.ContentValues();
-            lv.put("asset_id", assetID);
-            lv.put("asset_name", assetName);
-            lv.put("change_amount", ev.change);
-            lv.put("balance_before", before);
-            lv.put("balance_after", after);
-            lv.put("reason", ev.reason == null ? "" : ev.reason);
-            lv.put("ref_type", "transaction");
-            lv.put("ref_id", ev.txId);
-            lv.put("created_at", ev.time);
-            db.insertOrThrow("asset_ledgers", null, lv);
-        }
-        if (LocalApi.round2(assetBalance) != LocalApi.round2(running)) {
+        if (pending != 0) return;
+        if (anchor.isEmpty()) {
             android.content.ContentValues av = new android.content.ContentValues();
-            av.put("balance", LocalApi.round2(running));
+            av.put("sync_opening_balance", LocalApi.round2(assetBalance));
+            av.put("sync_manual_delta", 0.0);
+            av.put("balance_set_at", LocalApi.nowDB());
+            db.update("assets", av, "id = ?", new String[]{String.valueOf(assetID)});
+            return;
+        }
+        double txNet = transactionNetAfter(db, assetName, anchor);
+        double base = hasOpening ? LocalApi.round2(opening) : LocalApi.round2(LocalApi.round2(assetBalance) - txNet);
+        double finalBalance = LocalApi.round2(base + txNet);
+        if (LocalApi.round2(assetBalance) != finalBalance || !hasOpening || LocalApi.round2(opening) != base) {
+            android.content.ContentValues av = new android.content.ContentValues();
+            av.put("balance", finalBalance);
+            av.put("sync_opening_balance", base);
+            av.put("sync_manual_delta", 0.0);
+            av.put("balance_set_at", anchor);
             db.update("assets", av, "id = ?", new String[]{String.valueOf(assetID)});
         }
+    }
+
+    /** 用户填写当前余额：以当前时刻为锚点，此前明细视为已被余额吸收。 */
+    static void reversePendingAssetBalance(SQLiteDatabase db, long assetID, String assetName, double targetBalance) throws Exception {
+        targetBalance = LocalApi.round2(targetBalance);
+        android.content.ContentValues av = new android.content.ContentValues();
+        av.put("balance", targetBalance);
+        av.put("sync_opening_balance", targetBalance);
+        av.put("sync_manual_delta", 0.0);
+        av.put("balance_pending", 0);
+        av.put("balance_set_at", LocalApi.nowDB());
+        db.update("assets", av, "id = ?", new String[]{String.valueOf(assetID)});
+        rebuildAssetLedger(db, assetID);
     }
 
     static void rebuildAssetLedgerByName(SQLiteDatabase db, String name) throws Exception {
@@ -238,7 +153,57 @@ final class LedgerRebuild {
         for (Long id : ids) rebuildAssetLedger(db, id);
     }
 
-    // ---------- 旧库升级：补齐 time、重建流水、补齐历史同步载荷 ----------
+    /** 为尚无余额锚点的非待设置资产以当前余额和当前时刻建立锚点（余额不变）。 */
+    static void fillMissingOpeningBalances(SQLiteDatabase db) {
+        android.content.ContentValues av = new android.content.ContentValues();
+        av.put("balance_set_at", LocalApi.nowDB());
+        db.execSQL("UPDATE assets SET sync_opening_balance = balance, sync_manual_delta = 0, balance_set_at = ? " +
+                "WHERE COALESCE(balance_pending, 0) = 0 AND (balance_set_at IS NULL OR TRIM(balance_set_at) = '')",
+                new Object[]{LocalApi.nowDB()});
+    }
+
+    static void migrateBalanceAnchorV9(SQLiteDatabase db) {
+        android.content.ContentValues av = new android.content.ContentValues();
+        av.put("balance_set_at", LocalApi.nowDB());
+        db.execSQL("UPDATE assets SET sync_opening_balance = balance, sync_manual_delta = 0, balance_set_at = ? " +
+                "WHERE COALESCE(balance_pending, 0) = 0 AND (balance_set_at IS NULL OR TRIM(balance_set_at) = '')",
+                new Object[]{LocalApi.nowDB()});
+        try {
+            rebuildAllAssetLedgers(db);
+        } catch (Exception ignored) {
+        }
+    }
+
+    // ---------- 旧库升级：补齐 time、重算余额、补齐历史同步载荷 ----------
+
+    /** 升级到 v8：删除 asset_ledgers 表，并把旧余额折成新的期初基准（资产余额保持不变）。 */
+    static void migrateDropAssetLedgersV8(SQLiteDatabase db) {
+        boolean exists = false;
+        try (Cursor c = db.rawQuery("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'asset_ledgers'", null)) {
+            exists = c.moveToFirst();
+        }
+        if (!exists) return;
+        List<Object[]> rows = new ArrayList<>();
+        try (Cursor c = db.rawQuery("SELECT id, name, balance, COALESCE(sync_manual_delta, 0), COALESCE(balance_pending, 0) FROM assets ORDER BY id", null)) {
+            while (c.moveToNext()) rows.add(new Object[]{c.getLong(0), c.getString(1), c.getDouble(2), c.getDouble(3), c.getInt(4)});
+        }
+        for (Object[] row : rows) {
+            long id = (Long) row[0];
+            double bal = (Double) row[2];
+            int pending = (Integer) row[4];
+            if (pending != 0) continue;
+            android.content.ContentValues av = new android.content.ContentValues();
+            av.put("sync_opening_balance", LocalApi.round2(bal));
+            av.put("sync_manual_delta", 0.0);
+            av.put("balance_set_at", LocalApi.nowDB());
+            db.update("assets", av, "id = ?", new String[]{String.valueOf(id)});
+        }
+        db.execSQL("DROP TABLE IF EXISTS asset_ledgers");
+        try {
+            rebuildAllAssetLedgers(db);
+        } catch (Exception ignored) {
+        }
+    }
 
     static void migrateTransactionTimeV5(SQLiteDatabase db) {
         db.execSQL("UPDATE transactions SET time = COALESCE(NULLIF(substr(replace(COALESCE(created_at,''),'T',' '),12,8),''),'00:00:00') " +

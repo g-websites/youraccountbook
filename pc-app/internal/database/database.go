@@ -81,38 +81,12 @@ var Tables = []TableDef{
 		Indexes: nil,
 	},
 	{
-		Name: "asset_ledgers",
-		Columns: []ColumnDef{
-			{"id", "INTEGER"}, {"asset_id", "INTEGER"}, {"asset_name", "VARCHAR(50)"},
-			{"change_amount", "FLOAT"}, {"balance_before", "FLOAT"}, {"balance_after", "FLOAT"},
-			{"reason", "VARCHAR(200)"}, {"ref_type", "VARCHAR(30)"}, {"ref_id", "INTEGER"},
-			{"created_at", "DATETIME"},
-		},
-		CreateSQL: `CREATE TABLE IF NOT EXISTS asset_ledgers (
-	id INTEGER NOT NULL, 
-	asset_id INTEGER NOT NULL, 
-	asset_name VARCHAR(50) NOT NULL, 
-	change_amount FLOAT NOT NULL, 
-	balance_before FLOAT NOT NULL, 
-	balance_after FLOAT NOT NULL, 
-	reason VARCHAR(200) NOT NULL, 
-	ref_type VARCHAR(30) NOT NULL, 
-	ref_id INTEGER, 
-	created_at DATETIME, 
-	PRIMARY KEY (id)
-)`,
-		Indexes: []string{
-			`CREATE INDEX IF NOT EXISTS ix_asset_ledgers_id ON asset_ledgers (id)`,
-			`CREATE INDEX IF NOT EXISTS ix_asset_ledgers_asset_id ON asset_ledgers (asset_id)`,
-		},
-	},
-	{
 		Name: "assets",
 		Columns: []ColumnDef{
 			{"id", "INTEGER"}, {"name", "VARCHAR(50)"}, {"kind", "VARCHAR(30)"},
 			{"balance", "FLOAT"}, {"note", "VARCHAR(300)"}, {"created_at", "DATETIME"},
 			{"sync_uuid", "VARCHAR(36)"}, {"sync_opening_balance", "FLOAT"}, {"sync_manual_delta", "FLOAT"},
-			{"balance_pending", "INTEGER NOT NULL DEFAULT 0"},
+			{"balance_pending", "INTEGER NOT NULL DEFAULT 0"}, {"balance_set_at", "DATETIME"},
 		},
 		CreateSQL: `CREATE TABLE IF NOT EXISTS assets (
 	id INTEGER NOT NULL, 
@@ -125,6 +99,7 @@ var Tables = []TableDef{
 	sync_opening_balance FLOAT, 
 	sync_manual_delta FLOAT NOT NULL DEFAULT 0,
 	balance_pending INTEGER NOT NULL DEFAULT 0,
+	balance_set_at DATETIME,
 	PRIMARY KEY (id)
 )`,
 		Indexes: []string{
@@ -501,7 +476,7 @@ func ensureSyncRevision(db *sql.DB) error {
 	if _, err := db.Exec(`INSERT OR IGNORE INTO sync_meta ("key", value) VALUES ('revision', '1')`); err != nil {
 		return fmt.Errorf("init sync revision: %w", err)
 	}
-	tables := []string{"transactions", "assets", "asset_ledgers", "transaction_attachments", "app_settings"}
+	tables := []string{"transactions", "assets", "transaction_attachments", "app_settings"}
 	for _, table := range tables {
 		for _, suffix := range []string{"ai", "au", "ad"} {
 			name := fmt.Sprintf("trg_sync_rev_%s_%s", table, suffix)

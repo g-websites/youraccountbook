@@ -7,8 +7,6 @@ import (
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
-
-	
 )
 
 //go:embed public.pem

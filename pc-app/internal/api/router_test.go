@@ -156,12 +156,8 @@ func TestCreateAssetWritesInitialLedger(t *testing.T) {
 	e := newEnv(t)
 	id := e.makeAsset("微信", "电子钱包", 500)
 	led := decodeList(t, e.ok(http.MethodGet, "/api/assets/"+itoa(id)+"/ledger", ""))
-	if len(led) != 1 {
-		t.Fatalf("want 1 ledger row, got %d", len(led))
-	}
-	row := led[0].(map[string]any)
-	if row["change_amount"] != 500.0 || row["balance_before"] != 0.0 || row["balance_after"] != 500.0 {
-		t.Fatalf("unexpected ledger row: %v", row)
+	if len(led) != 0 {
+		t.Fatalf("want no initial ledger row, got %d: %v", len(led), led)
 	}
 }
 
@@ -177,17 +173,21 @@ func TestDuplicateAssetNameRejected(t *testing.T) {
 func TestUpdateAssetBalanceWritesAdjustmentLedger(t *testing.T) {
 	e := newEnv(t)
 	id := e.makeAsset("微信", "电子钱包", 100)
+	e.ok(http.MethodPost, "/api/transactions", `{"kind":"expense","category":"餐饮","channel":"微信","amount":20,"note":"lunch","date":"2026-11-08","time":"12:00:00"}`)
 	e.ok(http.MethodPut, "/api/assets/"+itoa(id), `{"name":"微信","kind":"电子钱包","balance":180,"note":""}`)
 	led := decodeList(t, e.ok(http.MethodGet, "/api/assets/"+itoa(id)+"/ledger", ""))
-	changes := []float64{}
-	for _, r := range led {
-		changes = append(changes, r.(map[string]any)["change_amount"].(float64))
+	if len(led) != 1 {
+		t.Fatalf("want only transaction ledger row, got %v", led)
 	}
-	if len(changes) != 2 || !(changes[0] == 180.0 || changes[0] == 80.0) || !(changes[1] == 100.0 || changes[1] == 80.0) {
-		t.Fatalf("unexpected ledger changes: %v", changes)
+	row := led[0].(map[string]any)
+	if row["change_amount"] != -20.0 || row["reason"] != "lunch" || row["ref_type"] != "transaction" {
+		t.Fatalf("asset flow should come from transaction note, got: %v", row)
 	}
-	if !(changes[0]+changes[1] == 180.0) {
-		t.Fatalf("changes should include 80 and 100, got %v", changes)
+	if _, hasBefore := row["balance_before"]; hasBefore {
+		t.Fatalf("asset flow should not expose balance_before: %v", row)
+	}
+	if got := e.assetBalance("微信"); got != 180 {
+		t.Fatalf("want balance 180, got %v", got)
 	}
 }
 
@@ -205,7 +205,13 @@ func TestDeleteAssetBlockedWhenUsedByTransaction(t *testing.T) {
 func TestCreateTransactionAdjustsAssetBalance(t *testing.T) {
 	e := newEnv(t)
 	e.makeAsset("微信", "电子钱包", 1000)
-	e.ok(http.MethodPost, "/api/transactions", `{"kind":"expense","category":"餐饮","channel":"微信","amount":60,"note":"午餐","date":"2026-11-08"}`)
+	// 余额设置之前补记的历史明细不改变当前余额。
+	e.ok(http.MethodPost, "/api/transactions", `{"kind":"expense","category":"餐饮","channel":"微信","amount":30,"note":"补记","date":"2026-11-08"}`)
+	if got := e.assetBalance("微信"); got != 1000 {
+		t.Fatalf("backdated transaction should not change balance, got %v", got)
+	}
+	// 余额设置之后记账的明细才会影响余额。
+	e.ok(http.MethodPost, "/api/transactions", `{"kind":"expense","category":"餐饮","channel":"微信","amount":60,"note":"午餐","date":"2099-11-08"}`)
 	if got := e.assetBalance("微信"); got != 940 {
 		t.Fatalf("want 940, got %v", got)
 	}
@@ -214,9 +220,9 @@ func TestCreateTransactionAdjustsAssetBalance(t *testing.T) {
 func TestUpdateTransactionReversesOldBalance(t *testing.T) {
 	e := newEnv(t)
 	e.makeAsset("微信", "电子钱包", 1000)
-	out := decodeMap(t, e.ok(http.MethodPost, "/api/transactions", `{"kind":"expense","category":"餐饮","channel":"微信","amount":60,"note":"lunch","date":"2026-11-08"}`))
+	out := decodeMap(t, e.ok(http.MethodPost, "/api/transactions", `{"kind":"expense","category":"餐饮","channel":"微信","amount":60,"note":"lunch","date":"2099-11-08"}`))
 	tid := int64(out["id"].(float64))
-	e.ok(http.MethodPut, "/api/transactions/"+itoa(tid), `{"kind":"expense","category":"餐饮","channel":"微信","amount":80,"note":"lunch upgraded","date":"2026-11-08"}`)
+	e.ok(http.MethodPut, "/api/transactions/"+itoa(tid), `{"kind":"expense","category":"餐饮","channel":"微信","amount":80,"note":"lunch upgraded","date":"2099-11-08"}`)
 	if got := e.assetBalance("微信"); got != 920 {
 		t.Fatalf("want 920, got %v", got)
 	}
@@ -225,8 +231,11 @@ func TestUpdateTransactionReversesOldBalance(t *testing.T) {
 func TestDeleteTransactionRestoresBalance(t *testing.T) {
 	e := newEnv(t)
 	e.makeAsset("微信", "电子钱包", 1000)
-	out := decodeMap(t, e.ok(http.MethodPost, "/api/transactions", `{"kind":"expense","category":"餐饮","channel":"微信","amount":60,"note":"lunch","date":"2026-11-08"}`))
+	out := decodeMap(t, e.ok(http.MethodPost, "/api/transactions", `{"kind":"expense","category":"餐饮","channel":"微信","amount":60,"note":"lunch","date":"2099-11-08"}`))
 	tid := int64(out["id"].(float64))
+	if got := e.assetBalance("微信"); got != 940 {
+		t.Fatalf("want 940 after create, got %v", got)
+	}
 	e.ok(http.MethodDelete, "/api/transactions/"+itoa(tid), "")
 	if got := e.assetBalance("微信"); got != 1000 {
 		t.Fatalf("want 1000, got %v", got)
@@ -269,11 +278,11 @@ func TestTransactionNoteAppearsInAssetLedger(t *testing.T) {
 func TestUpdateOnlyNoteDoesNotTouchLedger(t *testing.T) {
 	e := newEnv(t)
 	e.makeAsset("微信", "电子钱包", 1000)
-	out := decodeMap(t, e.ok(http.MethodPost, "/api/transactions", `{"kind":"expense","category":"餐饮","channel":"微信","amount":60,"note":"lunch","date":"2026-11-08"}`))
+	out := decodeMap(t, e.ok(http.MethodPost, "/api/transactions", `{"kind":"expense","category":"餐饮","channel":"微信","amount":60,"note":"lunch","date":"2099-11-08"}`))
 	tid := int64(out["id"].(float64))
 	aid := e.assetID("微信")
 	before := decodeList(t, e.ok(http.MethodGet, "/api/assets/"+itoa(aid)+"/ledger", ""))
-	e.ok(http.MethodPut, "/api/transactions/"+itoa(tid), `{"kind":"expense","category":"餐饮","channel":"微信","amount":60,"note":"lunch upgraded","date":"2026-11-08"}`)
+	e.ok(http.MethodPut, "/api/transactions/"+itoa(tid), `{"kind":"expense","category":"餐饮","channel":"微信","amount":60,"note":"lunch upgraded","date":"2099-11-08"}`)
 	after := decodeList(t, e.ok(http.MethodGet, "/api/assets/"+itoa(aid)+"/ledger", ""))
 	if len(after) != len(before) {
 		t.Fatalf("ledger grew from %d to %d", len(before), len(after))
@@ -698,7 +707,7 @@ func TestManualTransferFeeRecordedAsExpense(t *testing.T) {
 	e := newEnv(t)
 	e.makeAsset("微信", "电子钱包", 1000)
 	e.makeAsset("支付宝", "电子钱包", 200)
-	e.ok(http.MethodPost, "/api/transfer", `{"source_asset":"微信","target_asset":"支付宝","amount":300,"fee":5,"fee_category":"通讯","date":"2026-11-16","note":"转账"}`)
+	e.ok(http.MethodPost, "/api/transfer", `{"source_asset":"微信","target_asset":"支付宝","amount":300,"fee":5,"fee_category":"通讯","date":"2099-11-16","note":"转账"}`)
 	if e.assetBalance("微信") != 695 || e.assetBalance("支付宝") != 500 {
 		t.Fatalf("unexpected balances: %v %v", e.assetBalance("微信"), e.assetBalance("支付宝"))
 	}

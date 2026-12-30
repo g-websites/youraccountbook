@@ -1,6 +1,6 @@
 # 只为你记账 · Android 移动端（mobile-app）
 
-原生 Java + WebView + SQLite 实现的 Android 应用（无 Gradle / AndroidX 依赖，可离线工具链构建），当前版本 **2.2.1**。仅包含：**资产台账、资产流水、明细账本、统计报表、业务配置**，并在「设置」内连接 PC 端配对同步。
+原生 Java + WebView + SQLite 实现的 Android 应用（无 Gradle / AndroidX 依赖，可离线工具链构建），当前版本 **2.3.0**。仅包含：**资产台账、资产流水、明细账本、统计报表、业务配置**，并在「设置」内连接 PC 端配对同步；账单导入入口位于「记一笔」先选择支出 / 收入的弹窗中。
 
 ## 功能
 
@@ -12,7 +12,7 @@
 | 统计报表 | 月报 / 年报，支出 / 收入 / 结余卡片，「收支渠道统计 / 收支分类统计」两个 Tab，4 个 SVG 环形饼图 |
 | 设置 | 连接 PC 端（IP、端口、配对码、设备名）；已连接后展示地址、有效期、最近同步、待同步 / 失败 / 已同步计数，可立即同步、从 PC 初始化、断开连接；存在同步冲突时展示 PC 版本与本机版本摘要，支持逐条点击「用 PC 覆盖本机」或「用本机覆盖 PC」；业务配置（支出 / 收入分类增删与保存）；关于 |
 
-本地数据保存在 SQLite（`accountbook.db`，数据库版本 4）。PC 与 Android 各自维护 `sync_records` 同步记录表：明细新增/修改/删除（含附件增删）记一条 `transaction` 同步记录，资产台账手动新增/调整记一条 `asset` 同步记录，两端用同一套算法派生余额变化与资产流水；两端改不同记录自动合并，同一记录两端同时修改则挂起冲突由页面手工覆盖。附件文件保存在应用私有目录 `files/attachments/`，元数据随所属明细记录同步、二进制在同步后按上传/下载清单传输；「从 PC 初始化」会清空本机明细并重建同步记录基线。
+本地数据保存在 SQLite（`accountbook.db`，数据库版本 6）。PC 与 Android 各自维护 `sync_records` 同步记录表：明细新增/修改/删除（含附件增删）记一条 `transaction` 同步记录，资产台账手动新增/调整记一条 `asset` 同步记录，两端用同一套算法派生余额变化与资产流水；两端改不同记录自动合并，同一记录两端同时修改则挂起冲突由页面手工覆盖。附件文件保存在应用私有目录 `files/attachments/`，元数据随所属明细记录同步、二进制在同步后按上传/下载清单传输；「从 PC 初始化」会清空本机明细并重建同步记录基线。
 
 ## 连接 PC 端
 
@@ -47,8 +47,8 @@ mobile-app/
 
 ```powershell
 cd mobile-app
-.\build-apk.ps1                 # 默认版本自动读取 pc-app/wails.json 的 productVersion（与 PC 端一致，当前 2.2.1）
-.\build-apk.ps1 -Version 2.2.1  # 一般无需手动指定：升级 PC 版本后重新执行脚本即可同步
+.\build-apk.ps1                 # 默认版本自动读取 pc-app/wails.json 的 productVersion（与 PC 端一致，当前 2.3.0）
+.\build-apk.ps1 -Version 2.3.0  # 一般无需手动指定：升级 PC 版本后重新执行脚本即可同步
 ```
 
 依赖：Android SDK `D:\Android\sdk`（`platforms/android-34`、`build-tools/34.0.0`）、JDK 17+（本机使用 `D:\software\java\java17`；脚本也兼容 `D:\newsoft\java8` + `D:\newsoft\jdk-21.0.12.1` 组合）、调试签名 `%USERPROFILE%\.android\debug.keystore`（脚本会自动生成）。脚本输出 `dist\只为你记账-<channel>-<版本>.apk`。
@@ -56,7 +56,7 @@ cd mobile-app
 安装到模拟器 / 真机：
 
 ```powershell
-& "D:\Android\sdk\platform-tools\adb.exe" -s emulator-5554 install -r "dist\只为你记账-release-2.2.1.apk"
+& "D:\Android\sdk\platform-tools\adb.exe" -s emulator-5554 install -r "dist\只为你记账-debug-2.3.0.apk"
 & "D:\Android\sdk\platform-tools\adb.exe" -s emulator-5554 shell am start -n com.xiaoxiao.accountbook/.MainActivity
 ```
 

@@ -93,6 +93,7 @@ func (s *Server) Handler() http.Handler {
 
 	// 账单导入
 	mux.HandleFunc("POST /api/import/alipay", s.importAlipayBill)
+	mux.HandleFunc("POST /api/import/wechat", s.importWechatBill)
 
 	// 移动端同步（PC 设置页）
 	mux.HandleFunc("GET /api/sync/state", s.syncState)
@@ -212,12 +213,49 @@ func (s *Server) createTransaction(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listTransactions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	page, pageSize, paged, err := parsePageQuery(q, service.DefaultPageSize)
+	if err != nil {
+		writeErr(w, err, s.logf)
+		return
+	}
+	if paged {
+		out, err := s.Svc.ListTransactionsPage(filterFromQuery(q), page, pageSize)
+		if err != nil {
+			writeErr(w, err, s.logf)
+			return
+		}
+		service.WriteJSON(w, 200, out)
+		return
+	}
 	out, err := s.Svc.ListTransactions(filterFromQuery(q))
 	if err != nil {
 		writeErr(w, err, s.logf)
 		return
 	}
 	service.WriteJSON(w, 200, out)
+}
+
+func parsePageQuery(q url.Values, defaultSize int) (int, int, bool, error) {
+	pageRaw, sizeRaw := strings.TrimSpace(q.Get("page")), strings.TrimSpace(q.Get("page_size"))
+	if pageRaw == "" && sizeRaw == "" {
+		return 1, defaultSize, false, nil
+	}
+	page, pageSize := 1, defaultSize
+	if pageRaw != "" {
+		n, err := strconv.Atoi(pageRaw)
+		if err != nil || n < 1 {
+			return 0, 0, false, service.Errf(422, "页码参数不合法")
+		}
+		page = n
+	}
+	if sizeRaw != "" {
+		n, err := strconv.Atoi(sizeRaw)
+		if err != nil || n < 1 {
+			return 0, 0, false, service.Errf(422, "每页数量参数不合法")
+		}
+		pageSize = n
+	}
+	return page, pageSize, true, nil
 }
 
 func filterFromQuery(q url.Values) service.TransactionFilter {
@@ -278,6 +316,20 @@ func (s *Server) assetLedger(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := r.URL.Query()
+	page, pageSize, paged, err := parsePageQuery(q, service.DefaultPageSize)
+	if err != nil {
+		writeErr(w, err, s.logf)
+		return
+	}
+	if paged {
+		out, err := s.Svc.GetAssetLedgerPage(id, q.Get("start"), q.Get("end"), page, pageSize)
+		if err != nil {
+			writeErr(w, err, s.logf)
+			return
+		}
+		service.WriteJSON(w, 200, out)
+		return
+	}
 	out, err := s.Svc.GetAssetLedger(id, q.Get("start"), q.Get("end"))
 	if err != nil {
 		writeErr(w, err, s.logf)
@@ -567,6 +619,22 @@ func (s *Server) importAlipayBill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := s.Svc.ImportAlipayBillFile(in.Path)
+	if err != nil {
+		writeErr(w, err, s.logf)
+		return
+	}
+	service.WriteJSON(w, 200, out)
+}
+
+func (s *Server) importWechatBill(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Path string `json:"path"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, err, s.logf)
+		return
+	}
+	out, err := s.Svc.ImportWechatBillFile(in.Path)
 	if err != nil {
 		writeErr(w, err, s.logf)
 		return

@@ -57,18 +57,16 @@ func applyTransferRepayment(q querier, in models.TransferIn, kind, transferUUID,
 		return false, httpErr(400, "手续费不能为负数")
 	}
 
-	var refType, reasonOut, reasonIn, feeReason, feeNotePrefix string
+	var refType, reasonOut, reasonIn, feeNotePrefix string
 	if kind == "transfer" {
 		refType = "transfer"
 		reasonOut = fmt.Sprintf("资产转账转出：从%s转给%s", source, target)
 		reasonIn = fmt.Sprintf("资产转账转入：收到%s转账", source)
-		feeReason = fmt.Sprintf("资产转账手续费：从%s转给%s", source, target)
 		feeNotePrefix = "资产转账手续费"
 	} else {
 		refType = "repayment"
 		reasonOut = fmt.Sprintf("还款支出：用%s为%s还款", source, target)
 		reasonIn = fmt.Sprintf("还款到账：%s为%s还款", source, target)
-		feeReason = fmt.Sprintf("还款手续费：用%s为%s还款", source, target)
 		feeNotePrefix = "还款手续费"
 	}
 
@@ -100,7 +98,9 @@ func applyTransferRepayment(q querier, in models.TransferIn, kind, transferUUID,
 		if err != nil {
 			return false, err
 		}
-		if err := adjustAssetBalance(q, source, "expense", fee, false, feeReason, refType+"_fee", &feeID, ""); err != nil {
+		_ = feeID
+		// 手续费本身就是一条支出明细，由明细账本参与资产余额重算，不再写独立流水。
+		if err := rebuildAssetLedgerByName(q, source); err != nil {
 			return false, err
 		}
 		feeRecorded = true

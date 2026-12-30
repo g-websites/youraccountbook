@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
@@ -18,6 +19,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.util.Base64;
 import android.view.ActionMode;
 import android.view.ViewGroup;
@@ -33,6 +35,7 @@ import org.json.JSONObject;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -43,9 +46,11 @@ public class MainActivity extends Activity {
 
     private static final int REQ_PICK_ATTACHMENTS = 1001;
     private static final int REQ_TAKE_PHOTO = 1002;
+    private static final int REQ_PICK_BILL = 1003;
 
     private WebView webView;
     private String pendingAttachmentCallbackId;
+    private String pendingBillCallbackId;
     private Uri pendingCameraUri;
     private File pendingCameraFile;
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
@@ -294,6 +299,77 @@ public class MainActivity extends Activity {
                     sendResult(callbackId, r);
                 }
             });
+            return;
+        }
+        if (requestCode == REQ_PICK_BILL) {
+            final String callbackId = pendingBillCallbackId;
+            pendingBillCallbackId = null;
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                JSONObject r = new JSONObject();
+                try { r.put("ok", false); r.put("cancelled", true); r.put("error", "已取消选择"); } catch (Exception ignored) {}
+                sendResult(callbackId, r);
+                return;
+            }
+            final Uri uri = data.getData();
+            executor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    JSONObject r = new JSONObject();
+                    try {
+                        String name = queryDisplayName(uri);
+                        byte[] bytes = readUriBytes(uri, 20 * 1024 * 1024);
+                        JSONObject result;
+                        if (isXlsxBillFile(name, bytes)) {
+                            result = WechatBillImporter.importWechat(MainActivity.this, name, bytes);
+                        } else {
+                            result = AlipayBillImporter.importAlipay(MainActivity.this, name, bytes);
+                        }
+                        r.put("ok", true);
+                        r.put("result", result);
+                    } catch (Exception e) {
+                        String msg = e.getMessage();
+                        try {
+                            r.put("ok", false);
+                            r.put("error", msg == null || msg.isEmpty() ? "账单导入失败" : msg);
+                        } catch (Exception ignored) {}
+                    }
+                    sendResult(callbackId, r);
+                }
+            });
+        }
+    }
+
+    private boolean isXlsxBillFile(String name, byte[] bytes) {
+        if (name != null && name.toLowerCase(Locale.ROOT).endsWith(".xlsx")) return true;
+        return bytes != null && bytes.length >= 4 && bytes[0] == 'P' && bytes[1] == 'K' && bytes[2] == 3 && bytes[3] == 4;
+    }
+
+    private String queryDisplayName(Uri uri) {
+        String name = "";
+        try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) name = c.getString(0);
+        } catch (Exception ignored) {
+        }
+        if (name == null || name.trim().isEmpty()) {
+            String path = uri.getLastPathSegment();
+            name = path == null || path.trim().isEmpty() ? "alipay.csv" : path;
+        }
+        return name;
+    }
+
+    private byte[] readUriBytes(Uri uri, int maxBytes) throws Exception {
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            if (in == null) throw new Exception("无法打开账单文件");
+            byte[] buf = new byte[8192];
+            int n;
+            int total = 0;
+            while ((n = in.read(buf)) != -1) {
+                total += n;
+                if (total > maxBytes) throw new Exception("账单文件不能超过 20MB");
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
         }
     }
 
@@ -336,6 +412,46 @@ public class MainActivity extends Activity {
                         String msg = e.getMessage();
                         sendResult(callbackId, attachmentResponse(false, new JSONArray(), new JSONArray(),
                                 "无法打开文件选择器" + (msg == null || msg.isEmpty() ? "" : "：" + msg), false));
+                    }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void pickBillFile(final String callbackId) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (pendingBillCallbackId != null) {
+                        JSONObject old = new JSONObject();
+                        try { old.put("ok", false); old.put("cancelled", true); old.put("error", "已取消上一次选择"); } catch (Exception ignored) {}
+                        sendResult(pendingBillCallbackId, old);
+                    }
+                    Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    intent.setType("*/*");
+                    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    pendingBillCallbackId = callbackId;
+                    try {
+                        startActivityForResult(intent, REQ_PICK_BILL);
+                    } catch (ActivityNotFoundException e) {
+                        Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+                        fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                        fallback.setType("*/*");
+                        fallback.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        try {
+                            startActivityForResult(fallback, REQ_PICK_BILL);
+                        } catch (Exception ex) {
+                            pendingBillCallbackId = null;
+                            JSONObject r = new JSONObject();
+                            try { r.put("ok", false); r.put("error", "无法打开文件选择器"); } catch (Exception ignored) {}
+                            sendResult(callbackId, r);
+                        }
+                    } catch (Exception e) {
+                        pendingBillCallbackId = null;
+                        JSONObject r = new JSONObject();
+                        try { r.put("ok", false); r.put("error", "无法打开文件选择器"); } catch (Exception ignored) {}
+                        sendResult(callbackId, r);
                     }
                 }
             });

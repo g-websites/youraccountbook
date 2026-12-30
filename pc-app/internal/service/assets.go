@@ -2,7 +2,6 @@ package service
 
 import (
 	"database/sql"
-	"strings"
 	"time"
 
 	"accountbook/internal/models"
@@ -12,18 +11,27 @@ func scanAsset(row interface{ Scan(...any) error }) (*models.Asset, error) {
 	var a models.Asset
 	var note sql.NullString
 	var pending int
-	if err := row.Scan(&a.ID, &a.Name, &a.Kind, &a.Balance, &note, &a.CreatedAt, &a.SyncUUID, &pending); err != nil {
+	var setAt sql.NullString
+	if err := row.Scan(&a.ID, &a.Name, &a.Kind, &a.Balance, &note, &a.CreatedAt, &a.SyncUUID, &pending, &setAt); err != nil {
 		return nil, err
 	}
 	a.Note = models.NullStr(note)
 	a.BalancePending = pending != 0
+	if setAt.Valid {
+		a.BalanceSetAt = normalizeBalanceAnchor(setAt.String)
+	}
 	return &a, nil
 }
 
 func assetOut(a models.Asset) models.AssetOut {
+	setAt := ""
+	if a.BalanceSetAt != "" {
+		setAt = models.DBToSpace(a.BalanceSetAt)
+	}
 	return models.AssetOut{
 		Name: a.Name, Kind: a.Kind, Balance: a.Balance, Note: a.Note,
 		ID: a.ID, CreatedAt: models.DBToISO(a.CreatedAt), BalancePending: a.BalancePending,
+		BalanceSetAt: setAt,
 	}
 }
 
@@ -42,7 +50,7 @@ func validateAssetIn(in models.AssetIn) error {
 
 // ListAssets 对应 GET /api/assets（按类型、名称排序）。
 func (s *Service) ListAssets() ([]models.AssetOut, error) {
-	rows, err := s.DB.Query(`SELECT id, name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, ''), COALESCE(balance_pending, 0)
+	rows, err := s.DB.Query(`SELECT id, name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, ''), COALESCE(balance_pending, 0), balance_set_at
 		FROM assets ORDER BY kind, name`)
 	if err != nil {
 		return nil, err
@@ -77,10 +85,10 @@ func (s *Service) AssetNames(q querier) ([]string, error) {
 	return names, rows.Err()
 }
 
-// GetAssetLedger 对应 GET /api/assets/{id}/ledger。
+// GetAssetLedger 对应 GET /api/assets/{id}/ledger：直接查询明细账本，不单独维护资产流水表。
 func (s *Service) GetAssetLedger(assetID int64, start, end string) ([]models.AssetLedgerOut, error) {
-	var exists int64
-	err := s.DB.QueryRow(`SELECT id FROM assets WHERE id = ?`, assetID).Scan(&exists)
+	var assetName string
+	err := s.DB.QueryRow(`SELECT name FROM assets WHERE id = ?`, assetID).Scan(&assetName)
 	if err == sql.ErrNoRows {
 		return nil, httpErr(404, "资产不存在")
 	}
@@ -88,26 +96,26 @@ func (s *Service) GetAssetLedger(assetID int64, start, end string) ([]models.Ass
 		return nil, err
 	}
 
-	query := `SELECT id, asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, COALESCE(created_at, '')
-		FROM asset_ledgers WHERE asset_id = ?`
-	args := []any{assetID}
+	query := `SELECT id, kind, amount, COALESCE(note, ''), date, COALESCE(time, ''), COALESCE(created_at, '')
+		FROM transactions WHERE channel = ?`
+	args := []any{assetName}
 	if start != "" {
 		t, err := time.ParseInLocation("2006-01-02", start, time.Local)
 		if err != nil {
 			return nil, httpErr(400, "开始日期格式错误")
 		}
-		query += ` AND created_at >= ?`
-		args = append(args, t.Format("2006-01-02")+" 00:00:00")
+		query += ` AND date >= ?`
+		args = append(args, t.Format("2006-01-02"))
 	}
 	if end != "" {
 		t, err := time.ParseInLocation("2006-01-02", end, time.Local)
 		if err != nil {
 			return nil, httpErr(400, "结束日期格式错误")
 		}
-		query += ` AND created_at < ?`
-		args = append(args, t.AddDate(0, 0, 1).Format("2006-01-02")+" 00:00:00")
+		query += ` AND date <= ?`
+		args = append(args, t.Format("2006-01-02"))
 	}
-	query += ` ORDER BY created_at DESC, id DESC`
+	query += ` ORDER BY date DESC, COALESCE(time, '') DESC, id DESC`
 	rows, err := s.DB.Query(query, args...)
 	if err != nil {
 		return nil, err
@@ -115,23 +123,93 @@ func (s *Service) GetAssetLedger(assetID int64, start, end string) ([]models.Ass
 	defer rows.Close()
 	out := []models.AssetLedgerOut{}
 	for rows.Next() {
-		var l models.AssetLedger
-		var refID sql.NullInt64
-		if err := rows.Scan(&l.ID, &l.AssetID, &l.AssetName, &l.ChangeAmount, &l.BalanceBefore, &l.BalanceAfter,
-			&l.Reason, &l.RefType, &refID, &l.CreatedAt); err != nil {
+		var txID int64
+		var kind, note, date, txTime, createdAt string
+		var amount float64
+		if err := rows.Scan(&txID, &kind, &amount, &note, &date, &txTime, &createdAt); err != nil {
 			return nil, err
 		}
-		if refID.Valid {
-			v := refID.Int64
-			l.RefID = &v
+		change := round2(amount)
+		if kind != "income" {
+			change = round2(-change)
 		}
+		occurred := models.TxOccurredAt(date, txTime, createdAt)
+		refID := txID
 		out = append(out, models.AssetLedgerOut{
-			ID: l.ID, AssetID: l.AssetID, AssetName: l.AssetName,
-			ChangeAmount: l.ChangeAmount, BalanceBefore: l.BalanceBefore, BalanceAfter: l.BalanceAfter,
-			Reason: l.Reason, RefType: l.RefType, RefID: l.RefID, CreatedAt: models.DBToISO(l.CreatedAt),
+			ID: txID, AssetID: assetID, AssetName: assetName,
+			ChangeAmount: change, Reason: note,
+			RefType: "transaction", RefID: &refID, CreatedAt: models.DBToISO(occurred),
 		})
 	}
 	return out, rows.Err()
+}
+
+// GetAssetLedgerPage 返回分页后的资产流水以及筛选范围内的变动合计。
+func (s *Service) GetAssetLedgerPage(assetID int64, start, end string, page, pageSize int) (*models.AssetLedgerPageOut, error) {
+	var assetName string
+	err := s.DB.QueryRow(`SELECT name FROM assets WHERE id = ?`, assetID).Scan(&assetName)
+	if err == sql.ErrNoRows {
+		return nil, httpErr(404, "资产不存在")
+	}
+	if err != nil {
+		return nil, err
+	}
+	where := ` WHERE channel = ?`
+	args := []any{assetName}
+	if start != "" {
+		if _, err := time.ParseInLocation("2006-01-02", start, time.Local); err != nil {
+			return nil, httpErr(400, "开始日期格式错误")
+		}
+		where += ` AND date >= ?`
+		args = append(args, start)
+	}
+	if end != "" {
+		if _, err := time.ParseInLocation("2006-01-02", end, time.Local); err != nil {
+			return nil, httpErr(400, "结束日期格式错误")
+		}
+		where += ` AND date <= ?`
+		args = append(args, end)
+	}
+	var total int
+	var changeTotal float64
+	if err := s.DB.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN kind = 'income' THEN amount ELSE -amount END), 0) FROM transactions`+where, args...).
+		Scan(&total, &changeTotal); err != nil {
+		return nil, err
+	}
+	page, pageSize = normalizePage(page, pageSize, defaultTxPageSize)
+	rows, err := s.DB.Query(`SELECT id, kind, amount, COALESCE(note, ''), date, COALESCE(time, ''), COALESCE(created_at, '')
+		FROM transactions`+where+` ORDER BY date DESC, COALESCE(time, '') DESC, id DESC LIMIT ? OFFSET ?`, append(args, pageSize, (page-1)*pageSize)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.AssetLedgerOut{}
+	for rows.Next() {
+		var txID int64
+		var kind, note, date, txTime, createdAt string
+		var amount float64
+		if err := rows.Scan(&txID, &kind, &amount, &note, &date, &txTime, &createdAt); err != nil {
+			return nil, err
+		}
+		change := round2(amount)
+		if kind != "income" {
+			change = round2(-change)
+		}
+		occurred := models.TxOccurredAt(date, txTime, createdAt)
+		refID := txID
+		out = append(out, models.AssetLedgerOut{
+			ID: txID, AssetID: assetID, AssetName: assetName,
+			ChangeAmount: change, Reason: note,
+			RefType: "transaction", RefID: &refID, CreatedAt: models.DBToISO(occurred),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return &models.AssetLedgerPageOut{
+		Items: out, Total: total, Page: page, PageSize: pageSize,
+		TotalPages: pageCount(total, pageSize), ChangeTotal: round2(changeTotal),
+	}, nil
 }
 
 // CreateAsset 对应 POST /api/assets。
@@ -157,21 +235,25 @@ func (s *Service) CreateAsset(in models.AssetIn) (*models.AssetOut, error) {
 		return nil, err
 	}
 	now := models.NowDB()
+	pending := in.BalancePending
 	initial := round2(in.Balance)
+	balance := in.Balance
+	var anchor any
+	if pending {
+		balance = 0
+		initial = 0
+		anchor = nil
+	} else {
+		anchor = normalizeBalanceAnchor(now)
+	}
 	assetUUID := newUUID()
-	res, err := tx.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid, sync_opening_balance, sync_manual_delta) VALUES (?, ?, ?, ?, ?, ?, ?, 0)`,
-		name, in.Kind, in.Balance, in.Note, now, assetUUID, initial)
+	res, err := tx.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid, sync_opening_balance, sync_manual_delta, balance_pending, balance_set_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+		name, in.Kind, balance, in.Note, now, assetUUID, initial, boolInt(pending), anchor)
 	if err != nil {
 		return nil, err
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
-		return nil, err
-	}
-	if _, err := tx.Exec(`INSERT INTO asset_ledgers
-		(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, name, initial, 0.0, initial, "登记资产初始余额", "asset", id, now); err != nil {
 		return nil, err
 	}
 	if err := recordAssetLocal(tx, assetUUID); err != nil {
@@ -180,7 +262,10 @@ func (s *Service) CreateAsset(in models.AssetIn) (*models.AssetOut, error) {
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	out := models.AssetOut{Name: name, Kind: in.Kind, Balance: in.Balance, Note: in.Note, ID: id, CreatedAt: models.DBToISO(now)}
+	out := models.AssetOut{Name: name, Kind: in.Kind, Balance: balance, Note: in.Note, ID: id, CreatedAt: models.DBToISO(now), BalancePending: pending}
+	if !pending {
+		out.BalanceSetAt = models.DBToSpace(normalizeBalanceAnchor(now))
+	}
 	return &out, nil
 }
 
@@ -194,8 +279,13 @@ func (s *Service) UpdateAsset(id int64, in models.AssetIn) (*models.AssetOut, er
 		return nil, err
 	}
 	defer tx.Rollback()
-	item, err := scanAsset(tx.QueryRow(`SELECT id, name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, ''), COALESCE(balance_pending, 0)
+	var oldOpening sql.NullFloat64
+	var oldManual float64
+	item, err := scanAsset(tx.QueryRow(`SELECT id, name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, ''), COALESCE(balance_pending, 0), balance_set_at
 		FROM assets WHERE id = ?`, id))
+	if err == nil {
+		err = tx.QueryRow(`SELECT sync_opening_balance, COALESCE(sync_manual_delta, 0) FROM assets WHERE id = ?`, id).Scan(&oldOpening, &oldManual)
+	}
 	if err == sql.ErrNoRows {
 		return nil, httpErr(404, "资产不存在")
 	}
@@ -217,6 +307,9 @@ func (s *Service) UpdateAsset(id int64, in models.AssetIn) (*models.AssetOut, er
 	oldName := item.Name
 	oldBalance := round2(item.Balance)
 	newBalance := round2(in.Balance)
+	oldPending := item.BalancePending
+	newPending := in.BalancePending
+	nowAnchor := normalizeBalanceAnchor(models.NowDB())
 	// 与 1.0 一致：模型字段原样落库（名称以去空格后的值做级联判断）
 	if _, err := tx.Exec(`UPDATE assets SET name = ?, kind = ?, balance = ?, note = ? WHERE id = ?`,
 		in.Name, in.Kind, in.Balance, in.Note, id); err != nil {
@@ -226,29 +319,25 @@ func (s *Service) UpdateAsset(id int64, in models.AssetIn) (*models.AssetOut, er
 		if _, err := tx.Exec(`UPDATE transactions SET channel = ? WHERE channel = ?`, name, oldName); err != nil {
 			return nil, err
 		}
-		if _, err := tx.Exec(`UPDATE asset_ledgers SET asset_name = ? WHERE asset_id = ?`, name, id); err != nil {
-			return nil, err
-		}
 		if err := renameTransactionPayloadChannels(tx, oldName, name); err != nil {
 			return nil, err
 		}
 	}
-	balancePending := item.BalancePending
-	if balancePending {
-		// 账单导入自动建的账户首次填写当前余额：倒推期初余额并重建完整资产流水。
-		if err := reversePendingAssetBalance(tx, id, name, newBalance); err != nil {
+	balancePending := oldPending
+	if newPending {
+		// 用户选择暂不设置余额：清空余额锚点。
+		if _, err := tx.Exec(`UPDATE assets SET balance = 0, balance_pending = 1, sync_opening_balance = 0, sync_manual_delta = 0, balance_set_at = NULL WHERE id = ?`, id); err != nil {
+			return nil, err
+		}
+		balancePending = true
+	} else if oldPending || oldBalance != newBalance || item.BalanceSetAt == "" {
+		// 首次设置余额或手动调整余额：记录余额锚点时间，此前明细视为已被余额吸收。
+		if _, err := tx.Exec(`UPDATE assets SET balance = ?, balance_pending = 0, sync_opening_balance = ?, sync_manual_delta = 0, balance_set_at = ? WHERE id = ?`,
+			newBalance, newBalance, nowAnchor, id); err != nil {
 			return nil, err
 		}
 		balancePending = false
-	} else if oldBalance != newBalance {
-		if _, err := tx.Exec(`INSERT INTO asset_ledgers
-			(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, name, round2(newBalance-oldBalance), oldBalance, newBalance, "手动调整余额", "asset", id, models.NowDB()); err != nil {
-			return nil, err
-		}
-		if _, err := tx.Exec(`UPDATE assets SET sync_manual_delta = COALESCE(sync_manual_delta, 0) + ? WHERE id = ?`,
-			round2(newBalance-oldBalance), id); err != nil {
+		if err := rebuildAssetLedger(tx, id); err != nil {
 			return nil, err
 		}
 	}
@@ -258,80 +347,38 @@ func (s *Service) UpdateAsset(id int64, in models.AssetIn) (*models.AssetOut, er
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	out := models.AssetOut{Name: in.Name, Kind: in.Kind, Balance: in.Balance, Note: in.Note, ID: id, CreatedAt: models.DBToISO(item.CreatedAt), BalancePending: balancePending}
+	finalBalance := newBalance
+	if balancePending {
+		finalBalance = 0
+	}
+	out := models.AssetOut{Name: in.Name, Kind: in.Kind, Balance: finalBalance, Note: in.Note, ID: id, CreatedAt: models.DBToISO(item.CreatedAt), BalancePending: balancePending}
+	if !balancePending {
+		var setAt sql.NullString
+		if err := s.DB.QueryRow(`SELECT balance_set_at FROM assets WHERE id = ?`, id).Scan(&setAt); err == nil && setAt.Valid {
+			out.BalanceSetAt = models.DBToSpace(normalizeBalanceAnchor(setAt.String))
+		}
+	}
 	return &out, nil
 }
 
 // reversePendingAssetBalance 在用户为账单导入自动创建的账户填写当前余额后，
-// 用「当前余额 - 全部明细净变动 - 其他已保留流水净变动」倒推期初余额，
-// 重建初始余额流水与按记账时间排序的全部明细流水，使最终余额正好等于用户输入值。
+// 用「当前余额 - 全部明细净变动 - 其他已保留流水净变动」倒推期初基准，
+// 再按记账时间排序重建全部明细流水，使最终余额正好等于用户输入值。
 func reversePendingAssetBalance(q querier, assetID int64, name string, targetBalance float64) error {
-	txNet := 0.0
-	trows, err := q.Query(`SELECT kind, amount FROM transactions WHERE channel = ?`, name)
-	if err != nil {
-		return err
-	}
-	for trows.Next() {
-		var kind string
-		var amount float64
-		if err := trows.Scan(&kind, &amount); err != nil {
-			trows.Close()
-			return err
-		}
-		if kind == "income" {
-			txNet += amount
-		} else {
-			txNet -= amount
-		}
-	}
-	trows.Close()
-	if err := trows.Err(); err != nil {
-		return err
-	}
-
-	otherNet := 0.0
-	lrows, err := q.Query(`SELECT COALESCE(ref_type, ''), COALESCE(reason, ''), change_amount FROM asset_ledgers WHERE asset_id = ?`, assetID)
-	if err != nil {
-		return err
-	}
-	for lrows.Next() {
-		var refType, reason string
-		var change float64
-		if err := lrows.Scan(&refType, &reason, &change); err != nil {
-			lrows.Close()
-			return err
-		}
-		if !isTransactionLedgerRef(refType) && !strings.Contains(reason, "初始余额") {
-			otherNet += change
-		}
-	}
-	lrows.Close()
-	if err := lrows.Err(); err != nil {
-		return err
-	}
-
-	opening := round2(targetBalance - round2(txNet) - round2(otherNet))
-	var initialID int64
-	err = q.QueryRow(`SELECT id FROM asset_ledgers WHERE asset_id = ? AND COALESCE(ref_type, '') = 'asset' AND COALESCE(reason, '') LIKE '%初始余额%' ORDER BY id LIMIT 1`, assetID).Scan(&initialID)
-	if err == sql.ErrNoRows {
-		var createdAt string
-		_ = q.QueryRow(`SELECT COALESCE(created_at, '') FROM assets WHERE id = ?`, assetID).Scan(&createdAt)
-		if _, err := q.Exec(`INSERT INTO asset_ledgers
-			(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-			VALUES (?, ?, ?, 0, ?, '登记资产初始余额', 'asset', ?, ?)`,
-			assetID, name, opening, opening, assetID, createdAt); err != nil {
-			return err
-		}
-	} else if err != nil {
-		return err
-	} else if _, err := q.Exec(`UPDATE asset_ledgers SET change_amount = ? WHERE id = ?`, opening, initialID); err != nil {
-		return err
-	}
-	if _, err := q.Exec(`UPDATE assets SET balance = ?, balance_pending = 0, sync_opening_balance = ?, sync_manual_delta = 0 WHERE id = ?`,
-		targetBalance, opening, assetID); err != nil {
+	targetBalance = round2(targetBalance)
+	anchor := normalizeBalanceAnchor(models.NowDB())
+	if _, err := q.Exec(`UPDATE assets SET balance = ?, balance_pending = 0, sync_opening_balance = ?, sync_manual_delta = 0, balance_set_at = ? WHERE id = ?`,
+		targetBalance, targetBalance, anchor, assetID); err != nil {
 		return err
 	}
 	return rebuildAssetLedger(q, assetID)
+}
+
+func boolInt(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
 }
 
 // DeleteAsset 对应 DELETE /api/assets/{id}。
@@ -355,9 +402,6 @@ func (s *Service) DeleteAsset(id int64) error {
 		return httpErr(400, "该资产账户已有记账记录，不能删除；请先修改或删除相关记录")
 	}
 	if err != sql.ErrNoRows {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM asset_ledgers WHERE asset_id = ?`, id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM assets WHERE id = ?`, id); err != nil {

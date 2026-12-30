@@ -247,7 +247,7 @@ func (s *Service) ArchiveLedger() (*ArchiveResult, error) {
 
 // InitializeArchivedLedger 第二阶段：用户确认归档版本无误后，初始化当前账本。
 //   - 清空当前明细、附件关联与资产流水；
-//   - 资产台账余额保持不变，为每个资产写入一条「初始余额」流水；
+//   - 资产台账余额保持不变（仅更新期初基准，不写入初始余额流水）；
 //   - 明细/转账同步记录改为墓碑记录（保留旧 op_uuid），资产同步基线更新为期初余额；
 //   - 不主动递增 records_revision，手机端点击「从PC端初始化」后对齐归档后的状态。
 func (s *Service) InitializeArchivedLedger() (*ArchiveResult, error) {
@@ -325,28 +325,21 @@ func (s *Service) InitializeArchivedLedger() (*ArchiveResult, error) {
 		return nil, err
 	}
 
-	for _, table := range []string{"transaction_attachments", "transactions", "asset_ledgers"} {
+	for _, table := range []string{"transaction_attachments", "transactions"} {
 		if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {
 			return nil, err
 		}
 	}
-	archiveNow := models.NowDB()
-	ledgerCount := 0
 	for _, a := range assetList {
 		balance := round2(a.balance)
-		if _, err := tx.Exec(`UPDATE assets SET balance = ?, sync_opening_balance = ?, sync_manual_delta = 0 WHERE id = ?`,
-			balance, balance, a.id); err != nil {
+		if _, err := tx.Exec(`UPDATE assets SET balance = ?, sync_opening_balance = ?, sync_manual_delta = 0, balance_pending = 0, balance_set_at = ? WHERE id = ?`,
+			balance, balance, normalizeBalanceAnchor(models.NowDB()), a.id); err != nil {
 			return nil, err
 		}
-		if _, err := tx.Exec(`INSERT INTO asset_ledgers
-			(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-			VALUES (?, ?, ?, 0, ?, '初始余额', 'asset', ?, ?)`,
-			a.id, a.name, balance, balance, a.id, archiveNow); err != nil {
-			return nil, err
-		}
-		ledgerCount++
 	}
+	ledgerCount := 0
 
+	archiveNow := models.NowDB()
 	// 明细/转账同步记录改为墓碑记录，保留旧 op_uuid，防止旧手机记录回流或冲突。
 	type tombstoneRow struct {
 		entityType string
@@ -407,7 +400,7 @@ func (s *Service) InitializeArchivedLedger() (*ArchiveResult, error) {
 		}
 	}
 
-	// 用统一重建算法校准期初流水（仅剩初始余额流水时会保持余额不变）。
+	// 用统一重建算法校准流水（归档初始化后已无明细和流水，资产余额保持不变）。
 	if err := rebuildAllAssetLedgers(tx); err != nil {
 		return nil, err
 	}

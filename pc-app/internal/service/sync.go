@@ -78,12 +78,15 @@ type SyncSnapshotTxn struct {
 }
 
 type SyncSnapshotAsset struct {
-	Name      string  `json:"name"`
-	Kind      string  `json:"kind"`
-	Balance   float64 `json:"balance"`
-	Note      string  `json:"note"`
-	CreatedAt string  `json:"created_at"`
-	SyncUUID  string  `json:"sync_uuid"`
+	Name           string   `json:"name"`
+	Kind           string   `json:"kind"`
+	Balance        float64  `json:"balance"`
+	OpeningBalance *float64 `json:"opening_balance,omitempty"`
+	BalancePending bool     `json:"balance_pending,omitempty"`
+	BalanceSetAt   string   `json:"balance_set_at,omitempty"`
+	Note           string   `json:"note"`
+	CreatedAt      string   `json:"created_at"`
+	SyncUUID       string   `json:"sync_uuid"`
 }
 
 type SyncSnapshotLedger struct {
@@ -710,7 +713,7 @@ func (m *SyncManager) handleUploadSnapshot(w http.ResponseWriter, r *http.Reques
 	WriteJSON(w, 200, out)
 }
 
-// applyAndroidSnapshot 在单个事务内重置 PC 端账本数据（明细、资产、流水、收支分类），再写入 Android 快照。
+// applyAndroidSnapshot 在单个事务内重置 PC 端账本数据（明细、资产、收支分类），再写入 Android 快照并重算资产流水。
 func (s *Service) applyAndroidSnapshot(in *AndroidSnapshotIn) (*SyncInitFromAndroidOut, error) {
 	tx, err := s.DB.Begin()
 	if err != nil {
@@ -721,7 +724,7 @@ func (s *Service) applyAndroidSnapshot(in *AndroidSnapshotIn) (*SyncInitFromAndr
 	if err != nil {
 		return nil, err
 	}
-	for _, table := range []string{"transaction_attachments", "transactions", "asset_ledgers", "assets", "sync_log", "sync_records", "sync_conflicts"} {
+	for _, table := range []string{"transaction_attachments", "transactions", "assets", "sync_log", "sync_records", "sync_conflicts"} {
 		if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {
 			return nil, err
 		}
@@ -744,8 +747,27 @@ func (s *Service) applyAndroidSnapshot(in *AndroidSnapshotIn) (*SyncInitFromAndr
 		if strings.TrimSpace(a.SyncUUID) == "" {
 			a.SyncUUID = newUUID()
 		}
-		res, err := tx.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid, sync_opening_balance, sync_manual_delta) VALUES (?, ?, ?, ?, ?, ?, NULL, 0)`,
-			name, kind, round2(a.Balance), a.Note, createdAt, a.SyncUUID)
+		var openingArg any
+		if a.OpeningBalance != nil {
+			openingArg = round2(*a.OpeningBalance)
+		}
+		anchor := normalizeBalanceAnchor(a.BalanceSetAt)
+		if !a.BalancePending && anchor == "" {
+			anchor = normalizeBalanceAnchor(models.NowDB())
+		}
+		pendingInt := 0
+		balance := round2(a.Balance)
+		if a.BalancePending {
+			pendingInt = 1
+			balance = 0
+			openingArg = 0.0
+			anchor = ""
+		} else if openingArg == nil {
+			openingArg = balance
+		}
+		res, err := tx.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid, sync_opening_balance, sync_manual_delta, balance_pending, balance_set_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+			name, kind, balance, a.Note, createdAt, a.SyncUUID, openingArg, pendingInt, anchor)
 		if err != nil {
 			return nil, err
 		}
@@ -753,35 +775,8 @@ func (s *Service) applyAndroidSnapshot(in *AndroidSnapshotIn) (*SyncInitFromAndr
 		nameToID[name] = id
 		assetCount++
 	}
-	ledgerCount := 0
-	for _, l := range in.AssetLedgers {
-		assetName := TrimSpace(l.AssetName)
-		assetID := nameToID[assetName]
-		if assetID == 0 {
-			// 快照流水找不到对应账户时跳过，避免产生孤立流水
-			continue
-		}
-		refType := l.RefType
-		if refType == "" {
-			refType = "init"
-		}
-		createdAt := strings.TrimSpace(l.CreatedAt)
-		if createdAt == "" {
-			createdAt = models.NowDB()
-		}
-		var refID any
-		if l.RefID != nil {
-			refID = *l.RefID
-		}
-		if _, err := tx.Exec(`INSERT INTO asset_ledgers
-			(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			assetID, assetName, round2(l.ChangeAmount), round2(l.BalanceBefore), round2(l.BalanceAfter),
-			l.Reason, refType, refID, createdAt); err != nil {
-			return nil, err
-		}
-		ledgerCount++
-	}
+	// 资产流水不再随快照同步，由资产账户与明细数据统一重算。
+	_ = nameToID
 	txnCount := 0
 	for _, t := range in.Transactions {
 		kind := TrimSpace(t.Kind)
@@ -804,9 +799,14 @@ func (s *Service) applyAndroidSnapshot(in *AndroidSnapshotIn) (*SyncInitFromAndr
 		}
 		txnCount++
 	}
+	if err := fillMissingAssetOpeningBalances(tx); err != nil {
+		return nil, err
+	}
 	if err := rebuildAllAssetLedgers(tx); err != nil {
 		return nil, err
 	}
+	ledgerCount := 0
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM transactions`).Scan(&ledgerCount)
 	cleanList := func(items []string) []string {
 		out := make([]string, 0, len(items))
 		seen := map[string]bool{}
@@ -885,52 +885,25 @@ func (m *SyncManager) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	rows.Close()
 
 	assets := []map[string]any{}
-	rows, err = db.Query(`SELECT name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, '') FROM assets ORDER BY id`)
+	rows, err = db.Query(`SELECT name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, ''), COALESCE(sync_opening_balance, balance), COALESCE(sync_manual_delta, 0) FROM assets ORDER BY id`)
 	if err != nil {
 		WriteError(w, err)
 		return
 	}
 	for rows.Next() {
 		var name, kind, note, createdAt, syncUUID string
-		var balance float64
-		if err := rows.Scan(&name, &kind, &balance, &note, &createdAt, &syncUUID); err != nil {
+		var balance, opening, manual float64
+		if err := rows.Scan(&name, &kind, &balance, &note, &createdAt, &syncUUID, &opening, &manual); err != nil {
 			rows.Close()
 			WriteError(w, err)
 			return
 		}
 		assets = append(assets, map[string]any{
 			"name": name, "kind": kind, "balance": balance, "note": note,
-			"created_at": models.DBToSpace(createdAt),
-			"sync_uuid":  syncUUID,
-		})
-	}
-	rows.Close()
-
-	ledgers := []map[string]any{}
-	rows, err = db.Query(`SELECT id, asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, COALESCE(created_at, '') FROM asset_ledgers ORDER BY asset_id, id`)
-	if err != nil {
-		WriteError(w, err)
-		return
-	}
-	for rows.Next() {
-		var id, assetID int64
-		var assetName, reason, refType, createdAt string
-		var change, before, after float64
-		var refID sql.NullInt64
-		if err := rows.Scan(&id, &assetID, &assetName, &change, &before, &after, &reason, &refType, &refID, &createdAt); err != nil {
-			rows.Close()
-			WriteError(w, err)
-			return
-		}
-		var refVal any
-		if refID.Valid {
-			refVal = refID.Int64
-		}
-		ledgers = append(ledgers, map[string]any{
-			"id": id, "asset_id": assetID, "asset_name": assetName,
-			"change_amount": change, "balance_before": before, "balance_after": after,
-			"reason": reason, "ref_type": refType, "ref_id": refVal,
-			"created_at": models.DBToSpace(createdAt),
+			"created_at":      models.DBToSpace(createdAt),
+			"sync_uuid":       syncUUID,
+			"opening_balance": round2(opening + manual),
+			"manual_delta":    0.0,
 		})
 	}
 	rows.Close()
@@ -969,7 +942,6 @@ func (m *SyncManager) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		"synced_at":          models.NowISO(),
 		"transactions":       txns,
 		"assets":             assets,
-		"asset_ledgers":      ledgers,
 		"attachments":        attachments,
 		"expense_categories": m.settingListForSnapshot("expense_categories"),
 		"income_categories":  m.settingListForSnapshot("income_categories"),
@@ -1009,18 +981,12 @@ func syncEnsureAsset(q querier, name string) (*models.Asset, error) {
 		return nil, err
 	}
 	now := models.NowDB()
-	res, err := q.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid) VALUES (?, ?, ?, ?, ?, ?)`,
-		name, inferAssetKind(name), 0.0, "", now, newUUID())
+	res, err := q.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid, sync_opening_balance, sync_manual_delta, balance_pending, balance_set_at) VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?)`,
+		name, inferAssetKind(name), 0.0, "", now, newUUID(), normalizeBalanceAnchor(now))
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	if _, err := q.Exec(`INSERT INTO asset_ledgers
-		(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, name, 0.0, 0.0, 0.0, "移动端同步自动建账户", "sync", id, now); err != nil {
-		return nil, err
-	}
 	return &models.Asset{ID: id, Name: name, Kind: inferAssetKind(name), Balance: 0, Note: "", CreatedAt: now}, nil
 }
 
@@ -1102,13 +1068,12 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string, attachmen
 		date := toStr(payload["date"])
 		now := models.NowDB()
 		syncTime := resolveTransactionTime(toStr(payload["time"]), date, "", "", now)
-		res, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, time, created_at, sync_uuid)
+		_, err = q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, time, created_at, sync_uuid)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, kind, category, channel, amount, noteVal, date, syncTime, now, uuid)
 		if err != nil {
 			return "rejected", fmt.Sprintf("处理异常：%v", err)
 		}
-		id, _ := res.LastInsertId()
-		if err := adjustAssetBalance(q, channel, kind, amount, false, category, "transaction", &id, noteVal); err != nil {
+		if err := rebuildAssetLedgerByName(q, channel); err != nil {
 			return "rejected", errDetail(err)
 		}
 		return "accepted", ""
@@ -1133,32 +1098,15 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string, attachmen
 			category := toStr(payload["category"])
 			now := models.NowDB()
 			syncTime := resolveTransactionTime(toStr(payload["time"]), dateVal, "", "", now)
-			res, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, time, created_at, sync_uuid)
+			_, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, time, created_at, sync_uuid)
 				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, newKind, category, newChannel, newAmount, noteVal, dateVal, syncTime, now, uuid)
 			if err != nil {
 				return "rejected", fmt.Sprintf("处理异常：%v", err)
 			}
-			id, _ := res.LastInsertId()
-			if err := adjustAssetBalance(q, newChannel, newKind, newAmount, false, category, "transaction", &id, noteVal); err != nil {
+			if err := rebuildAssetLedgerByName(q, newChannel); err != nil {
 				return "rejected", errDetail(err)
 			}
 			return "accepted", "降级为新增"
-		}
-		moneyChanged := item.Channel != newChannel || item.Kind != newKind || round2(item.Amount) != newAmount
-		if moneyChanged {
-			if err := adjustAssetBalance(q, item.Channel, item.Kind, item.Amount, true, item.Category, "transaction", &item.ID, item.Note); err != nil {
-				return "rejected", errDetail(err)
-			}
-			if _, err := syncEnsureAsset(q, newChannel); err != nil {
-				return "rejected", fmt.Sprintf("处理异常：%v", err)
-			}
-			newCategory := toStr(payload["category"])
-			if newCategory == "" {
-				newCategory = item.Category
-			}
-			if err := adjustAssetBalance(q, newChannel, newKind, newAmount, false, newCategory, "transaction", &item.ID, noteVal); err != nil {
-				return "rejected", errDetail(err)
-			}
 		}
 		newCategory := toStr(payload["category"])
 		if newCategory == "" {
@@ -1173,6 +1121,9 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string, attachmen
 			newKind, newCategory, newChannel, newAmount, noteVal, newDate, newTime, item.ID); err != nil {
 			return "rejected", fmt.Sprintf("处理异常：%v", err)
 		}
+		if err := rebuildAssetLedgersForNames(q, item.Channel, newChannel); err != nil {
+			return "rejected", errDetail(err)
+		}
 		return "accepted", ""
 
 	case "transaction.delete":
@@ -1183,15 +1134,15 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string, attachmen
 		if item == nil {
 			return "duplicate", "明细不存在（已删）"
 		}
-		if err := adjustAssetBalance(q, item.Channel, item.Kind, item.Amount, true, item.Category, "transaction", &item.ID, item.Note); err != nil {
-			return "rejected", errDetail(err)
-		}
 		storedAtts, err := deleteAttachmentsForTransaction(q, item.ID)
 		if err != nil {
 			return "rejected", fmt.Sprintf("处理异常：%v", err)
 		}
 		if _, err := q.Exec(`DELETE FROM transactions WHERE id = ?`, item.ID); err != nil {
 			return "rejected", fmt.Sprintf("处理异常：%v", err)
+		}
+		if err := rebuildAssetLedgerByName(q, item.Channel); err != nil {
+			return "rejected", errDetail(err)
 		}
 		if len(attachmentsDir) > 0 {
 			removeStoredAttachmentFiles(attachmentsDir[0], storedAtts)
@@ -1240,16 +1191,8 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string, attachmen
 		balance := round2(toFloat(payload["balance"]))
 		noteVal := toStr(payload["note"])
 		now := models.NowDB()
-		res, err := q.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid) VALUES (?, ?, ?, ?, ?, ?)`,
-			name, kind, balance, noteVal, now, uuid)
-		if err != nil {
-			return "rejected", fmt.Sprintf("处理异常：%v", err)
-		}
-		id, _ := res.LastInsertId()
-		if _, err := q.Exec(`INSERT INTO asset_ledgers
-			(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, name, balance, 0.0, balance, "登记资产初始余额", "sync", id, now); err != nil {
+		if _, err := q.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid, sync_opening_balance, sync_manual_delta, balance_pending, balance_set_at) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+			name, kind, balance, noteVal, now, uuid, balance, normalizeBalanceAnchor(now)); err != nil {
 			return "rejected", fmt.Sprintf("处理异常：%v", err)
 		}
 		return "accepted", ""
@@ -1269,13 +1212,12 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string, attachmen
 			_ = syncRecordLog(q, uuid, etype, deviceID, "accepted", "余额未变")
 			return "accepted", "余额未变"
 		}
-		if _, err := q.Exec(`UPDATE assets SET balance = ? WHERE id = ?`, newBalance, asset.ID); err != nil {
+		nowAnchor := normalizeBalanceAnchor(models.NowDB())
+		if _, err := q.Exec(`UPDATE assets SET balance = ?, sync_opening_balance = ?, sync_manual_delta = 0, balance_pending = 0, balance_set_at = ? WHERE id = ?`,
+			newBalance, newBalance, nowAnchor, asset.ID); err != nil {
 			return "rejected", fmt.Sprintf("处理异常：%v", err)
 		}
-		if _, err := q.Exec(`INSERT INTO asset_ledgers
-			(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			asset.ID, name, round2(newBalance-oldBalance), oldBalance, newBalance, "移动端同步调整余额", "sync", asset.ID, models.NowDB()); err != nil {
+		if err := rebuildAssetLedger(q, asset.ID); err != nil {
 			return "rejected", fmt.Sprintf("处理异常：%v", err)
 		}
 		_ = syncRecordLog(q, uuid, etype, deviceID, "accepted", "")
@@ -1295,36 +1237,20 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string, attachmen
 		if fee < 0 {
 			return "rejected", "手续费不能为负数"
 		}
-		src, err := syncEnsureAsset(q, source)
+		_, err := syncEnsureAsset(q, source)
 		if err != nil {
 			return "rejected", fmt.Sprintf("处理异常：%v", err)
 		}
-		tgt, err := syncEnsureAsset(q, target)
+		_, err = syncEnsureAsset(q, target)
 		if err != nil {
 			return "rejected", fmt.Sprintf("处理异常：%v", err)
 		}
 		now := models.NowDB()
-		srcBefore := round2(src.Balance)
-		srcAfter := round2(srcBefore - amount)
-		if _, err := q.Exec(`UPDATE assets SET balance = ? WHERE id = ?`, srcAfter, src.ID); err != nil {
-			return "rejected", fmt.Sprintf("处理异常：%v", err)
+		if err := adjustAssetAmount(q, source, -amount, fmt.Sprintf("资产转账转出：从%s转给%s", source, target), "sync"); err != nil {
+			return "rejected", errDetail(err)
 		}
-		if _, err := q.Exec(`INSERT INTO asset_ledgers
-			(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			src.ID, source, -amount, srcBefore, srcAfter, fmt.Sprintf("资产转账转出：从%s转给%s", source, target), "sync", nil, now); err != nil {
-			return "rejected", fmt.Sprintf("处理异常：%v", err)
-		}
-		tgtBefore := round2(tgt.Balance)
-		tgtAfter := round2(tgtBefore + amount)
-		if _, err := q.Exec(`UPDATE assets SET balance = ? WHERE id = ?`, tgtAfter, tgt.ID); err != nil {
-			return "rejected", fmt.Sprintf("处理异常：%v", err)
-		}
-		if _, err := q.Exec(`INSERT INTO asset_ledgers
-			(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			tgt.ID, target, amount, tgtBefore, tgtAfter, fmt.Sprintf("资产转账转入：收到%s转账", source), "sync", nil, now); err != nil {
-			return "rejected", fmt.Sprintf("处理异常：%v", err)
+		if err := adjustAssetAmount(q, target, amount, fmt.Sprintf("资产转账转入：收到%s转账", source), "sync"); err != nil {
+			return "rejected", errDetail(err)
 		}
 		if fee > 0 {
 			feeCategory := toStr(payload["fee_category"])
@@ -1346,9 +1272,8 @@ func applySyncEvent(q querier, ev models.SyncEventIn, deviceID string, attachmen
 			if err != nil {
 				return "rejected", fmt.Sprintf("处理异常：%v", err)
 			}
-			feeID, _ := res.LastInsertId()
-			if err := adjustAssetBalance(q, source, "expense", fee, false,
-				fmt.Sprintf("资产转账手续费：从%s转给%s", source, target), "sync_fee", &feeID, ""); err != nil {
+			_ = res
+			if err := rebuildAssetLedgerByName(q, source); err != nil {
 				return "rejected", errDetail(err)
 			}
 		}
@@ -1573,7 +1498,7 @@ func (s *Service) SyncInitFromAndroid(id int64) (*SyncInitFromAndroidOut, error)
 	out := &SyncInitFromAndroidOut{OK: true}
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM transactions`).Scan(&out.Transactions)
 	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM assets`).Scan(&out.Assets)
-	_ = s.DB.QueryRow(`SELECT COUNT(*) FROM asset_ledgers`).Scan(&out.Ledgers)
+	out.Ledgers = out.Transactions
 	return out, nil
 }
 

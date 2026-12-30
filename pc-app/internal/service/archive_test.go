@@ -40,12 +40,12 @@ func TestArchiveLedgerCopiesDatabaseAndResetsCurrentLedger(t *testing.T) {
 		t.Fatalf("CreateAsset: %v", err)
 	}
 	if _, err := svc.CreateTransaction(models.TransactionIn{
-		Kind: "expense", Category: "餐饮", Channel: "现金", Amount: 100, Date: "2026-08-01", Time: "09:30:15",
+		Kind: "expense", Category: "餐饮", Channel: "现金", Amount: 100, Date: "2099-08-01", Time: "09:30:15",
 	}); err != nil {
 		t.Fatalf("CreateTransaction 1: %v", err)
 	}
 	if _, err := svc.CreateTransaction(models.TransactionIn{
-		Kind: "expense", Category: "交通", Channel: "现金", Amount: 50.5, Date: "2026-12-31", Time: "23:59:59",
+		Kind: "expense", Category: "交通", Channel: "现金", Amount: 50.5, Date: "2099-12-31", Time: "23:59:59",
 	}); err != nil {
 		t.Fatalf("CreateTransaction 2: %v", err)
 	}
@@ -62,7 +62,7 @@ func TestArchiveLedgerCopiesDatabaseAndResetsCurrentLedger(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ArchiveLedger: %v", err)
 	}
-	wantFile := "account-from-2026-08-01-09-30-15-to-2026-12-31-23-59-59.db"
+	wantFile := "account-from-2099-08-01-09-30-15-to-2099-12-31-23-59-59.db"
 	if res.File != wantFile {
 		t.Fatalf("archive filename = %q, want %q", res.File, wantFile)
 	}
@@ -82,8 +82,8 @@ func TestArchiveLedgerCopiesDatabaseAndResetsCurrentLedger(t *testing.T) {
 		t.Fatalf("current transactions before initialize = %d, want 2", len(beforeInitTxs))
 	}
 	beforeInitLedgers, err := svc.GetAssetLedger(asset.ID, "", "")
-	if err != nil || len(beforeInitLedgers) != 3 {
-		t.Fatalf("current ledgers before initialize = %d err=%v, want 3", len(beforeInitLedgers), err)
+	if err != nil || len(beforeInitLedgers) != 2 {
+		t.Fatalf("current ledgers before initialize = %d err=%v, want 2", len(beforeInitLedgers), err)
 	}
 
 	// 第二阶段：用户确认归档版本正常后手动初始化当前账本。
@@ -91,7 +91,7 @@ func TestArchiveLedgerCopiesDatabaseAndResetsCurrentLedger(t *testing.T) {
 	if err != nil {
 		t.Fatalf("InitializeArchivedLedger: %v", err)
 	}
-	if initRes.File != wantFile || initRes.Ledgers != 1 {
+	if initRes.File != wantFile || initRes.Ledgers != 0 {
 		t.Fatalf("unexpected initialize result: %+v", initRes)
 	}
 	if svc.PendingArchive() != nil {
@@ -119,8 +119,8 @@ func TestArchiveLedgerCopiesDatabaseAndResetsCurrentLedger(t *testing.T) {
 	if err != nil {
 		t.Fatalf("viewer ledger: %v", err)
 	}
-	if len(archivedLedgers) != 3 {
-		t.Fatalf("archived ledgers = %d, want 3", len(archivedLedgers))
+	if len(archivedLedgers) != 2 {
+		t.Fatalf("archived ledgers = %d, want 2", len(archivedLedgers))
 	}
 
 	// 当前账本：明细清空、余额不变、仅剩一条期初流水。
@@ -139,12 +139,8 @@ func TestArchiveLedgerCopiesDatabaseAndResetsCurrentLedger(t *testing.T) {
 	if err != nil {
 		t.Fatalf("current ledger: %v", err)
 	}
-	if len(ledgers) != 1 {
-		t.Fatalf("current ledgers = %d, want 1: %+v", len(ledgers), ledgers)
-	}
-	l := ledgers[0]
-	if l.Reason != "初始余额" || l.ChangeAmount != 849.5 || l.BalanceBefore != 0 || l.BalanceAfter != 849.5 {
-		t.Fatalf("unexpected opening ledger: %+v", l)
+	if len(ledgers) != 0 {
+		t.Fatalf("current ledgers = %d, want 0: %+v", len(ledgers), ledgers)
 	}
 
 	// 资产同步基线对齐为归档后的期初余额。

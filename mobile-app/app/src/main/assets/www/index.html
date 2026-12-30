@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
 <title>只为你记账</title>
-<link rel="stylesheet" href="style.css?v=__APP_VERSION__-20261229h" />
+<link rel="stylesheet" href="style.css?v=__APP_VERSION__-20261230b" />
 </head>
 <body>
 <div class="app-shell">
@@ -144,9 +144,9 @@
           <option>银行卡</option><option>电子钱包</option><option>现金</option><option>信用卡</option><option>其他</option>
         </select>
       </label>
-      <label>账户余额<input name="balance" type="number" step="0.01" inputmode="decimal" placeholder="0.00" /></label>
+      <label>账户余额（可不填）<input name="balance" type="number" step="0.01" inputmode="decimal" placeholder="不填表示暂不设置" /></label>
       <label>备注<input name="note" maxlength="100" placeholder="选填" /></label>
-      <p class="form-hint" id="assetFormHint" style="display:none">账户名称为跨端识别标识，创建后不可修改；余额变化会生成资产流水并同步到 PC 端。</p>
+      <p class="form-hint" id="assetFormHint" style="display:none">账户名称为跨端识别标识，创建后不可修改；修改余额会自动重算全部历史资产流水并同步到 PC 端。</p>
       <div class="modal-actions">
         <button class="secondary-btn" type="button" data-close="assetModal">取消</button>
         <button class="primary-btn" type="submit">保存</button>
@@ -172,6 +172,18 @@
         <small>收到的钱</small>
       </button>
     </div>
+    <div class="kind-picker-options kind-import-options">
+      <button class="kind-option import-option" id="importAlipayBtn" type="button">
+        <span class="kind-symbol">⇩</span>
+        <b>导入支付宝支付账单</b>
+        <small>选择交易明细 CSV</small>
+      </button>
+      <button class="kind-option import-option" id="importWechatBtn" type="button">
+        <span class="kind-symbol">⇩</span>
+        <b>导入微信支付账单</b>
+        <small>选择支付账单 XLSX</small>
+      </button>
+    </div>
   </div>
 </div>
 
@@ -188,7 +200,12 @@
         <label>分类<input name="category" id="txCategoryInput" maxlength="30" placeholder="点击手动输入，长按选择历史分类" autocomplete="off" /></label>
         <label>记账时间<input name="datetime" id="txDateTime" type="text" readonly inputmode="none" placeholder="请选择记账时间" /></label>
         <label>金额<input name="amount" type="number" step="0.01" inputmode="decimal" placeholder="0.00" /></label>
-        <label>渠道账户<select name="channel"></select></label>
+        <label>渠道账户
+          <div class="sheet-select" data-picker-title="选择渠道账户">
+            <span class="sheet-select-label">请选择渠道账户</span>
+            <select name="channel" aria-label="渠道账户"></select>
+          </div>
+        </label>
         <label>备注<input name="note" maxlength="100" placeholder="选填" /></label>
       </div>
       <div class="tx-tab-pane" data-tx-pane="attachments">
@@ -242,13 +259,13 @@
   </div>
 </div>
 
-<!-- 长按分类输入框：从底部选择历史分类 -->
-<div class="modal-backdrop category-picker" id="txCategoryPickerModal">
-  <div class="modal-sheet category-picker-sheet">
-    <div class="modal-head"><h2 id="txCategoryPickerTitle">选择历史分类</h2><button class="icon-btn" type="button" data-close="txCategoryPickerModal">×</button></div>
-    <div class="category-picker-list" id="txCategoryPickerList"></div>
+<!-- 通用底部滑动选择器：筛选下拉 / 记一笔渠道账户 / 长按历史分类 -->
+<div class="modal-backdrop sheet-picker-backdrop" id="sheetPickerModal">
+  <div class="modal-sheet sheet-picker-sheet">
+    <div class="modal-head"><h2 id="sheetPickerTitle">请选择</h2><button class="icon-btn" type="button" data-close="sheetPickerModal">×</button></div>
+    <div class="sheet-picker-list" id="sheetPickerList"></div>
     <div class="modal-actions">
-      <button class="secondary-btn" type="button" data-close="txCategoryPickerModal">取消</button>
+      <button class="secondary-btn" type="button" data-close="sheetPickerModal">取消</button>
     </div>
   </div>
 </div>
@@ -287,15 +304,32 @@
   <div class="modal-sheet filter-sheet">
     <div class="modal-head"><h2>筛选条件</h2><button class="icon-btn" type="button" data-close="filterDrawer">×</button></div>
     <form id="filterForm" class="modal-form filter-form">
-      <label>月份<select id="ledgerMonthSelect" aria-label="月份"></select></label>
-      <label>类型
-        <select id="kindFilter" aria-label="类型">
-          <option value="all">全部类型</option>
-          <option value="expense">支出</option>
-          <option value="income">收入</option>
-        </select>
+      <label>收支账户
+        <div class="sheet-select" data-picker-title="选择收支账户">
+          <span class="sheet-select-label">全部收支账户</span>
+          <select id="ledgerChannelFilter" aria-label="收支账户"><option value="all">全部收支账户</option></select>
+        </div>
       </label>
-      <label>分类<select id="categoryFilter" aria-label="分类"><option value="all">全部分类</option></select></label>
+      <div class="two-col">
+        <label>起始日期<input id="ledgerStartDate" type="date" aria-label="起始日期"></label>
+        <label>截止日期<input id="ledgerEndDate" type="date" aria-label="截止日期"></label>
+      </div>
+      <label>类型
+        <div class="sheet-select" data-picker-title="选择收支类型">
+          <span class="sheet-select-label">全部类型</span>
+          <select id="kindFilter" aria-label="类型">
+            <option value="all">全部类型</option>
+            <option value="expense">支出</option>
+            <option value="income">收入</option>
+          </select>
+        </div>
+      </label>
+      <label>分类
+        <div class="sheet-select" data-picker-title="选择分类">
+          <span class="sheet-select-label">全部分类</span>
+          <select id="categoryFilter" aria-label="分类"><option value="all">全部分类</option></select>
+        </div>
+      </label>
       <div class="modal-actions">
         <button class="secondary-btn" id="filterResetBtn" type="button">重置</button>
         <button class="primary-btn" type="submit">应用筛选</button>
@@ -336,6 +370,6 @@
 </div>
 
 <div class="toast" id="toast"></div>
-<script src="app.js?v=__APP_VERSION__-20261229h"></script>
+<script src="app.js?v=__APP_VERSION__-20261230c"></script>
 </body>
 </html>

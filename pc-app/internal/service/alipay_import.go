@@ -379,11 +379,6 @@ func (s *Service) ImportAlipayBillFile(path string) (*models.BillImportResult, e
 			if err != nil {
 				return nil, err
 			}
-			if _, err := tx.Exec(`INSERT INTO asset_ledgers
-				(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-				VALUES (?, ?, 0, 0, 0, '登记资产初始余额', 'asset', ?, ?)`, id, row.Channel, id, now); err != nil {
-				return nil, err
-			}
 			if err := recordAssetLocal(tx, assetUUID); err != nil {
 				return nil, err
 			}

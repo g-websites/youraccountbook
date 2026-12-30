@@ -10,6 +10,8 @@ export function ExportLedger(arg1:string):Promise<string>;
 
 export function ImportAlipayBill():Promise<models.BillImportResult>;
 
+export function ImportWechatBill():Promise<models.BillImportResult>;
+
 export function OpenArchiveWindow(arg1:string):Promise<void>;
 
 export function OpenAttachment(arg1:number):Promise<void>;

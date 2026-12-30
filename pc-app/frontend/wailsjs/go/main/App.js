@@ -18,6 +18,10 @@ export function ImportAlipayBill() {
   return window['go']['main']['App']['ImportAlipayBill']();
 }
 
+export function ImportWechatBill() {
+  return window['go']['main']['App']['ImportWechatBill']();
+}
+
 export function OpenArchiveWindow(arg1) {
   return window['go']['main']['App']['OpenArchiveWindow'](arg1);
 }

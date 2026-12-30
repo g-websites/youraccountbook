@@ -62,16 +62,17 @@ type SyncAttachmentMeta struct {
 }
 
 type SyncTransactionPayload struct {
-	SyncUUID    string               `json:"sync_uuid"`
-	Kind        string               `json:"kind"`
-	Category    string               `json:"category"`
-	Channel     string               `json:"channel"`
-	Amount      float64              `json:"amount"`
-	Note        string               `json:"note"`
-	Date        string               `json:"date"`
-	Time        string               `json:"time"`
-	CreatedAt   string               `json:"created_at"`
-	Attachments []SyncAttachmentMeta `json:"attachments"`
+	SyncUUID        string               `json:"sync_uuid"`
+	Kind            string               `json:"kind"`
+	Category        string               `json:"category"`
+	Channel         string               `json:"channel"`
+	Amount          float64              `json:"amount"`
+	Note            string               `json:"note"`
+	Date            string               `json:"date"`
+	Time            string               `json:"time"`
+	CreatedAt       string               `json:"created_at"`
+	ExternalOrderNo string               `json:"external_order_no,omitempty"`
+	Attachments     []SyncAttachmentMeta `json:"attachments"`
 }
 
 type SyncAssetPayload struct {
@@ -81,6 +82,8 @@ type SyncAssetPayload struct {
 	Balance        float64  `json:"balance"`
 	OpeningBalance *float64 `json:"opening_balance,omitempty"`
 	ManualDelta    float64  `json:"manual_delta"`
+	BalancePending bool     `json:"balance_pending"`
+	BalanceSetAt   string   `json:"balance_set_at,omitempty"`
 	Note           string   `json:"note"`
 	CreatedAt      string   `json:"created_at"`
 }
@@ -215,6 +218,14 @@ func saveSyncRecord(q querier, entityType, entityUUID, action, opUUID, payload s
 	return err
 }
 
+func nullIfEmpty(s string) any {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
 func normalizeSyncTime(v string) string {
 	v = strings.TrimSpace(v)
 	if v == "" {
@@ -230,8 +241,8 @@ func normalizeSyncTime(v string) string {
 func buildTransactionPayload(q querier, txUUID string) (*SyncTransactionPayload, error) {
 	var p SyncTransactionPayload
 	var note sql.NullString
-	err := q.QueryRow(`SELECT kind, category, channel, amount, COALESCE(note, ''), date, COALESCE(time, ''), COALESCE(created_at, ''), sync_uuid
-		FROM transactions WHERE sync_uuid = ?`, txUUID).Scan(&p.Kind, &p.Category, &p.Channel, &p.Amount, &note, &p.Date, &p.Time, &p.CreatedAt, &p.SyncUUID)
+	err := q.QueryRow(`SELECT kind, category, channel, amount, COALESCE(note, ''), date, COALESCE(time, ''), COALESCE(created_at, ''), sync_uuid, COALESCE(external_order_no, '')
+		FROM transactions WHERE sync_uuid = ?`, txUUID).Scan(&p.Kind, &p.Category, &p.Channel, &p.Amount, &note, &p.Date, &p.Time, &p.CreatedAt, &p.SyncUUID, &p.ExternalOrderNo)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -271,9 +282,11 @@ func buildAssetPayload(q querier, assetUUID string) (*SyncAssetPayload, error) {
 	var p SyncAssetPayload
 	var opening sql.NullFloat64
 	var manual sql.NullFloat64
+	var pending int
+	var setAt sql.NullString
 	err := q.QueryRow(`SELECT name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), sync_uuid,
-		sync_opening_balance, sync_manual_delta FROM assets WHERE sync_uuid = ?`, assetUUID).
-		Scan(&p.Name, &p.Kind, &p.Balance, &p.Note, &p.CreatedAt, &p.SyncUUID, &opening, &manual)
+		sync_opening_balance, sync_manual_delta, COALESCE(balance_pending, 0), balance_set_at FROM assets WHERE sync_uuid = ?`, assetUUID).
+		Scan(&p.Name, &p.Kind, &p.Balance, &p.Note, &p.CreatedAt, &p.SyncUUID, &opening, &manual, &pending, &setAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -281,12 +294,19 @@ func buildAssetPayload(q querier, assetUUID string) (*SyncAssetPayload, error) {
 		return nil, err
 	}
 	p.Balance = round2(p.Balance)
+	openingVal := round2(p.Balance)
 	if opening.Valid {
-		v := round2(opening.Float64)
-		p.OpeningBalance = &v
+		openingVal = round2(opening.Float64)
 	}
 	if manual.Valid {
-		p.ManualDelta = round2(manual.Float64)
+		openingVal = round2(openingVal + round2(manual.Float64))
+	}
+	v := round2(openingVal)
+	p.OpeningBalance = &v
+	p.ManualDelta = 0
+	p.BalancePending = pending != 0
+	if setAt.Valid {
+		p.BalanceSetAt = normalizeBalanceAnchor(setAt.String)
 	}
 	p.CreatedAt = normalizeSyncTime(p.CreatedAt)
 	return &p, nil
@@ -380,45 +400,30 @@ func (s *Service) seedSyncBaseline() {
 	}
 	defer tx.Rollback()
 	changed := false
-	// 1) 老旧资产补齐 opening_balance = 当前余额 - 现存明细累计影响
-	rows, err := tx.Query(`SELECT id, name, balance, COALESCE(sync_opening_balance, NULL) FROM assets ORDER BY id`)
+	// 1) 老旧资产建立余额锚点：当前余额视为此刻快照，过去明细不再改变余额。
+	rows, err := tx.Query(`SELECT id, COALESCE(balance, 0), COALESCE(balance_pending, 0), balance_set_at FROM assets ORDER BY id`)
 	if err == nil {
 		type ar struct {
 			id      int64
-			name    string
 			balance float64
-			opening sql.NullFloat64
+			pending int
+			setAt   sql.NullString
 		}
 		list := []ar{}
 		for rows.Next() {
 			var a ar
-			if rows.Scan(&a.id, &a.name, &a.balance, &a.opening) == nil {
+			if rows.Scan(&a.id, &a.balance, &a.pending, &a.setAt) == nil {
 				list = append(list, a)
 			}
 		}
 		rows.Close()
+		nowAnchor := normalizeBalanceAnchor(models.NowDB())
 		for _, a := range list {
-			if a.opening.Valid {
+			if a.pending != 0 || normalizeBalanceAnchor(a.setAt.String) != "" {
 				continue
 			}
-			var sumDelta float64
-			trows, qerr := tx.Query(`SELECT kind, amount FROM transactions WHERE channel = ? AND COALESCE(sync_derived, 0) = 0`, a.name)
-			if qerr == nil {
-				for trows.Next() {
-					var kind string
-					var amount float64
-					if trows.Scan(&kind, &amount) == nil {
-						if kind == "income" {
-							sumDelta += amount
-						} else {
-							sumDelta -= amount
-						}
-					}
-				}
-				trows.Close()
-			}
-			opening := round2(a.balance - round2(sumDelta))
-			_, _ = tx.Exec(`UPDATE assets SET sync_opening_balance = ?, sync_manual_delta = COALESCE(sync_manual_delta, 0) WHERE id = ?`, opening, a.id)
+			_, _ = tx.Exec(`UPDATE assets SET sync_opening_balance = ?, sync_manual_delta = 0, balance_set_at = ? WHERE id = ?`,
+				round2(a.balance), nowAnchor, a.id)
 			changed = true
 		}
 	}
@@ -597,8 +602,14 @@ func applyRemoteTransactionPC(q querier, rec syncRecordRow) ([]string, error) {
 		if err := requireAssetChannel(q, p.Channel); err != nil {
 			return nil, err
 		}
-		res, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, time, created_at, sync_uuid, sync_derived)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`, p.Kind, p.Category, p.Channel, amount, p.Note, p.Date, txTime, p.CreatedAt, rec.EntityUUID)
+		if p.ExternalOrderNo != "" {
+			var dup int64
+			if derr := q.QueryRow(`SELECT id FROM transactions WHERE external_order_no = ? LIMIT 1`, p.ExternalOrderNo).Scan(&dup); derr == nil {
+				return nil, fmt.Errorf("交易订单号已存在：%s", p.ExternalOrderNo)
+			}
+		}
+		res, err := q.Exec(`INSERT INTO transactions (kind, category, channel, amount, note, date, time, created_at, sync_uuid, sync_derived, external_order_no)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`, p.Kind, p.Category, p.Channel, amount, p.Note, p.Date, txTime, p.CreatedAt, rec.EntityUUID, nullIfEmpty(p.ExternalOrderNo))
 		if err != nil {
 			return nil, err
 		}
@@ -611,33 +622,20 @@ func applyRemoteTransactionPC(q querier, rec syncRecordRow) ([]string, error) {
 	if err := requireAssetChannel(q, p.Channel); err != nil {
 		return nil, err
 	}
-	if _, err := q.Exec(`UPDATE transactions SET kind = ?, category = ?, channel = ?, amount = ?, note = ?, date = ?, time = ? WHERE id = ?`,
-		p.Kind, p.Category, p.Channel, amount, p.Note, p.Date, txTime, existingID); err != nil {
+	if p.ExternalOrderNo != "" {
+		var dup int64
+		if derr := q.QueryRow(`SELECT id FROM transactions WHERE external_order_no = ? AND id != ? LIMIT 1`, p.ExternalOrderNo, existingID).Scan(&dup); derr == nil {
+			return nil, fmt.Errorf("交易订单号已存在：%s", p.ExternalOrderNo)
+		}
+	}
+	if _, err := q.Exec(`UPDATE transactions SET kind = ?, category = ?, channel = ?, amount = ?, note = ?, date = ?, time = ?, external_order_no = COALESCE(NULLIF(?, ''), external_order_no) WHERE id = ?`,
+		p.Kind, p.Category, p.Channel, amount, p.Note, p.Date, txTime, p.ExternalOrderNo, existingID); err != nil {
 		return nil, err
 	}
 	return reconcileTransactionAttachmentsPC(q, existingID, p.Attachments)
 }
 
-func adjustAssetManualDeltaPC(q querier, id int64, name string, delta float64) error {
-	delta = round2(delta)
-	if delta == 0 {
-		return nil
-	}
-	var balance float64
-	if err := q.QueryRow(`SELECT balance FROM assets WHERE id = ?`, id).Scan(&balance); err != nil {
-		return err
-	}
-	before := round2(balance)
-	after := round2(before + delta)
-	if _, err := q.Exec(`UPDATE assets SET balance = ? WHERE id = ?`, after, id); err != nil {
-		return err
-	}
-	_, err := q.Exec(`INSERT INTO asset_ledgers
-		(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-		VALUES (?, ?, ?, ?, ?, '手动调整余额', 'asset', ?, ?)`, id, name, delta, before, after, id, models.NowDB())
-	return err
-}
-
+// 远端资产载荷中的 opening_balance 与 manual_delta 统一折为期初基准，不再生成初始余额/手动调整余额流水。
 func applyRemoteAssetPC(q querier, rec syncRecordRow) ([]string, error) {
 	if rec.Action == "delete" {
 		var id int64
@@ -653,9 +651,6 @@ func applyRemoteAssetPC(q querier, rec syncRecordRow) ([]string, error) {
 		if err := q.QueryRow(`SELECT COUNT(1) FROM transactions WHERE channel = ?`, name).Scan(&used); err == nil && used > 0 {
 			// 与 PC 删除规则保持一致：有明细引用时保留资产，不破坏余额一致性。
 			return nil, nil
-		}
-		if _, err := q.Exec(`DELETE FROM asset_ledgers WHERE asset_id = ?`, id); err != nil {
-			return nil, err
 		}
 		if _, err := q.Exec(`DELETE FROM assets WHERE id = ?`, id); err != nil {
 			return nil, err
@@ -677,36 +672,42 @@ func applyRemoteAssetPC(q querier, rec syncRecordRow) ([]string, error) {
 	if p.OpeningBalance != nil {
 		opening = round2(*p.OpeningBalance)
 	}
-	manual := round2(p.ManualDelta)
+	base := round2(opening + round2(p.ManualDelta))
+	anchor := normalizeBalanceAnchor(p.BalanceSetAt)
+	if !p.BalancePending && anchor == "" {
+		// 旧端未携带锚点：以本次同步时刻作为锚点，余额保持载荷值。
+		anchor = normalizeBalanceAnchor(models.NowDB())
+	}
 	created := normalizeSyncTime(p.CreatedAt)
 	var id int64
 	var oldName string
-	var oldManual float64
-	var oldOpening sql.NullFloat64
-	err := q.QueryRow(`SELECT id, name, COALESCE(sync_manual_delta, 0), sync_opening_balance FROM assets WHERE sync_uuid = ?`, rec.EntityUUID).
-		Scan(&id, &oldName, &oldManual, &oldOpening)
+	err := q.QueryRow(`SELECT id, name FROM assets WHERE sync_uuid = ?`, rec.EntityUUID).Scan(&id, &oldName)
 	if err == sql.ErrNoRows {
 		var dup int64
 		if derr := q.QueryRow(`SELECT id FROM assets WHERE name = ?`, name).Scan(&dup); derr == nil {
 			// 同名不同 uuid：保留本机原资产，由冲突/人工处理。
 			return nil, fmt.Errorf("资产账户名称已存在：%s", name)
 		}
-		bal := round2(opening + manual)
-		res, err := q.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid, sync_opening_balance, sync_manual_delta)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, name, p.Kind, bal, p.Note, created, rec.EntityUUID, opening, manual)
+		pendingInt := 0
+		bal := base
+		var anchorArg any = anchor
+		if p.BalancePending {
+			pendingInt = 1
+			bal = 0
+			base = 0
+			anchorArg = nil
+		}
+		res, err := q.Exec(`INSERT INTO assets (name, kind, balance, note, created_at, sync_uuid, sync_opening_balance, sync_manual_delta, balance_pending, balance_set_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`, name, p.Kind, bal, p.Note, created, rec.EntityUUID, base, pendingInt, anchorArg)
 		if err != nil {
 			return nil, err
 		}
-		id, _ = res.LastInsertId()
-		if _, err := q.Exec(`INSERT INTO asset_ledgers
-			(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
-			VALUES (?, ?, ?, 0, ?, '登记资产初始余额', 'asset', ?, ?)`, id, name, opening, opening, id, created); err != nil {
-			return nil, err
+		if p.BalancePending {
+			return nil, nil
 		}
-		if manual != 0 {
-			if err := adjustAssetManualDeltaPC(q, id, name, manual); err != nil {
-				return nil, err
-			}
+		newID, _ := res.LastInsertId()
+		if err := rebuildAssetLedger(q, newID); err != nil {
+			return nil, err
 		}
 		return nil, nil
 	}
@@ -719,24 +720,29 @@ func applyRemoteAssetPC(q querier, rec syncRecordRow) ([]string, error) {
 			return nil, fmt.Errorf("资产账户名称已存在：%s", name)
 		}
 	}
-	if _, err := q.Exec(`UPDATE assets SET name = ?, kind = ?, note = ?, sync_opening_balance = ?, sync_manual_delta = ? WHERE id = ?`,
-		name, p.Kind, p.Note, opening, manual, id); err != nil {
+	pendingInt := 0
+	bal := base
+	var anchorArg any = anchor
+	if p.BalancePending {
+		pendingInt = 1
+		bal = 0
+		base = 0
+		anchorArg = nil
+	}
+	if _, err := q.Exec(`UPDATE assets SET name = ?, kind = ?, balance = ?, note = ?, sync_opening_balance = ?, sync_manual_delta = 0, balance_pending = ?, balance_set_at = ? WHERE id = ?`,
+		name, p.Kind, bal, p.Note, base, pendingInt, anchorArg, id); err != nil {
 		return nil, err
+	}
+	if !p.BalancePending {
+		if err := rebuildAssetLedger(q, id); err != nil {
+			return nil, err
+		}
 	}
 	if oldName != name {
 		if _, err := q.Exec(`UPDATE transactions SET channel = ? WHERE channel = ?`, name, oldName); err != nil {
 			return nil, err
 		}
-		if _, err := q.Exec(`UPDATE asset_ledgers SET asset_name = ? WHERE asset_id = ?`, name, id); err != nil {
-			return nil, err
-		}
 		_ = renameTransactionPayloadChannels(q, oldName, name)
-	}
-	delta := round2(manual - oldManual)
-	if delta != 0 {
-		if err := adjustAssetManualDeltaPC(q, id, name, delta); err != nil {
-			return nil, err
-		}
 	}
 	return nil, nil
 }
@@ -1155,6 +1161,22 @@ func (m *SyncManager) handleRecordsSync(w http.ResponseWriter, r *http.Request) 
 				bumpRecordsRevision(tx)
 				continue
 			}
+			// 两端都已非待同步：属于历史基线/派生字段分叉而非并发编辑，不再挂冲突；内容相同直接对齐操作号，内容不同以 PC 为准下发覆盖。
+			if !pcRec.Pending && !andRec.Pending {
+				_, _ = tx.Exec(`DELETE FROM sync_conflicts WHERE entity_type = ? AND entity_uuid = ?`, pcRec.EntityType, pcRec.EntityUUID)
+				if sameSyncContent(pcRec, andRec) {
+					if pcRec.OpUUID != andRec.OpUUID {
+						_, _ = tx.Exec(`UPDATE sync_records SET op_uuid = ? WHERE entity_type = ? AND entity_uuid = ?`, andRec.OpUUID, pcRec.EntityType, pcRec.EntityUUID)
+						pcRec.OpUUID = andRec.OpUUID
+						pcMap[key] = pcRec
+					}
+				} else {
+					toAndroid = append(toAndroid, pcRec.out(true, "pc"))
+				}
+				changed = true
+				bumpRecordsRevision(tx)
+				continue
+			}
 			// 未解决冲突：刷新双方版本摘要后挂起。
 			_ = upsertConflict(tx, pcRec, andRec, "")
 			unsentConflicts[key] = true
@@ -1188,10 +1210,9 @@ func (m *SyncManager) handleRecordsSync(w http.ResponseWriter, r *http.Request) 
 			toAndroid = append(toAndroid, pcRec.out(false, ""))
 			continue
 		}
-		// 两端都非 pending 但操作号/内容不同：视为基线分叉，挂起冲突。
+		// 两端都非 pending 但内容不同：不是并发修改，视为基线漂移，以 PC 端为准下发对齐。
 		if !sameSyncContent(pcRec, andRec) {
-			_ = upsertConflict(tx, pcRec, andRec, "")
-			unsentConflicts[key] = true
+			toAndroid = append(toAndroid, pcRec.out(true, "pc"))
 			changed = true
 			bumpRecordsRevision(tx)
 		} else {
@@ -1305,46 +1326,23 @@ func loadConflictRow(q querier, entityType, entityUUID string) (syncConflictRow,
 
 func authoritativeSnapshot(q querier) (map[string]any, error) {
 	assets := []map[string]any{}
-	rows, err := q.Query(`SELECT sync_uuid, name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_opening_balance, balance), COALESCE(sync_manual_delta, 0) FROM assets ORDER BY id`)
+	rows, err := q.Query(`SELECT sync_uuid, name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_opening_balance, balance), COALESCE(sync_manual_delta, 0), COALESCE(balance_pending, 0), balance_set_at FROM assets ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var uuid, name, kind, note, created string
 		var balance, opening, manual float64
-		if err := rows.Scan(&uuid, &name, &kind, &balance, &note, &created, &opening, &manual); err != nil {
+		var pending int
+		var setAt sql.NullString
+		if err := rows.Scan(&uuid, &name, &kind, &balance, &note, &created, &opening, &manual, &pending, &setAt); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		assets = append(assets, map[string]any{
 			"sync_uuid": uuid, "name": name, "kind": kind, "balance": balance, "note": note,
-			"created_at": models.DBToSpace(created), "opening_balance": opening, "manual_delta": manual,
-		})
-	}
-	rows.Close()
-	ledgers := []map[string]any{}
-	rows, err = q.Query(`SELECT l.asset_id, l.asset_name, l.change_amount, l.balance_before, l.balance_after, l.reason, l.ref_type, l.ref_id, COALESCE(l.created_at, ''), COALESCE(a.sync_uuid, '')
-		FROM asset_ledgers l LEFT JOIN assets a ON a.id = l.asset_id ORDER BY l.asset_id, l.id`)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var assetID int64
-		var assetName, reason, refType, created, assetUUID string
-		var change, before, after float64
-		var refID sql.NullInt64
-		if err := rows.Scan(&assetID, &assetName, &change, &before, &after, &reason, &refType, &refID, &created, &assetUUID); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		var refVal any
-		if refID.Valid {
-			refVal = refID.Int64
-		}
-		ledgers = append(ledgers, map[string]any{
-			"asset_id": assetID, "asset_sync_uuid": assetUUID, "asset_name": assetName,
-			"change_amount": change, "balance_before": before, "balance_after": after,
-			"reason": reason, "ref_type": refType, "ref_id": refVal, "created_at": models.DBToSpace(created),
+			"created_at": models.DBToSpace(created), "opening_balance": round2(opening + manual), "manual_delta": 0.0,
+			"balance_pending": pending != 0, "balance_set_at": normalizeBalanceAnchor(setAt.String),
 		})
 	}
 	rows.Close()
@@ -1367,7 +1365,7 @@ func authoritativeSnapshot(q querier) (map[string]any, error) {
 		income = defaultList("income_categories")
 	}
 	return map[string]any{
-		"assets": assets, "asset_ledgers": ledgers,
+		"assets":             assets,
 		"expense_categories": expense, "income_categories": income,
 	}, nil
 }

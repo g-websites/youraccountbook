@@ -220,13 +220,23 @@ select,input{outline:0}
 select,input{-webkit-appearance:none;appearance:none}
 select{background-image:linear-gradient(45deg,transparent 50%,#8c968f 50%),linear-gradient(135deg,#8c968f 50%,transparent 50%);background-position:calc(100% - 16px) 19px,calc(100% - 11px) 19px;background-size:5px 5px,5px 5px;background-repeat:no-repeat;padding-right:26px}
 .modal-form select,.form-grid select{background-color:#fff}
-.modal-backdrop.category-picker{z-index:26}
-.category-picker-sheet{max-height:70vh}
-.category-picker-list{margin-top:6px;border:1px solid var(--line);border-radius:10px;background:#fafbf9;max-height:45vh;overflow-y:auto;-webkit-overflow-scrolling:touch}
-.category-picker-item{display:block;width:100%;height:46px;line-height:46px;padding:0 14px;border:0;border-bottom:1px solid #edf1ed;background:transparent;color:var(--ink);font-size:14px;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.category-picker-item:last-child{border-bottom:0}
-.category-picker-item:active{background:#eef4ef;color:var(--green)}
-.category-picker-empty{padding:18px 14px;text-align:center;color:var(--muted);font-size:12px;line-height:1.6}
+/* 通用底部滑动选择器：筛选下拉 / 记一笔渠道账户 / 长按历史分类 */
+.sheet-select{position:relative;margin-top:6px;height:46px;border:1px solid var(--line);border-radius:10px;background:#fff;display:flex;align-items:center;padding:0 36px 0 12px;font-size:15px;color:var(--ink);cursor:pointer;overflow:hidden;user-select:none;-webkit-user-select:none}
+.sheet-select::after{content:'';position:absolute;right:16px;top:50%;width:7px;height:7px;border-right:1.5px solid #8c968f;border-bottom:1.5px solid #8c968f;transform:translateY(-65%) rotate(45deg);pointer-events:none}
+.sheet-select:active{background:#f7faf8}
+.sheet-select.disabled{opacity:.6;pointer-events:none}
+.sheet-select-label{display:block;width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px;line-height:44px}
+.modal-form .sheet-select select{position:absolute;inset:0;width:100%;height:100%;margin:0;padding:0;border:0;opacity:0;pointer-events:none;background-image:none}
+.modal-backdrop.sheet-picker-backdrop{z-index:28}
+.sheet-picker-sheet{max-height:68vh;display:flex;flex-direction:column;overflow:hidden;padding-bottom:14px}
+.sheet-picker-list{flex:1;min-height:0;max-height:46vh;margin-top:6px;border:1px solid var(--line);border-radius:10px;background:#fafbf9;overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
+.sheet-picker-item{display:flex;align-items:center;justify-content:space-between;width:100%;height:48px;padding:0 14px;border:0;border-bottom:1px solid #edf1ed;background:transparent;color:var(--ink);font-size:14px;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sheet-picker-item:last-child{border-bottom:0}
+.sheet-picker-item span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sheet-picker-item i{font-style:normal;color:var(--green);font-size:15px;margin-left:10px;flex-shrink:0}
+.sheet-picker-item:active{background:#eef4ef;color:var(--green)}
+.sheet-picker-item.active{background:var(--green2);color:var(--green);font-weight:600}
+.sheet-picker-empty{padding:22px 14px;text-align:center;color:var(--muted);font-size:12px;line-height:1.6}
 /* 资产台账内嵌资产流水视图 */
 .back-btn{border:1px solid var(--line);background:#fff;color:var(--green);border-radius:6px;height:36px;padding:0 12px;font-size:13px;font-weight:600;margin-bottom:12px}
 .back-btn:active{background:#f2f5f2}
@@ -244,6 +254,7 @@ select{background-image:linear-gradient(45deg,transparent 50%,#8c968f 50%),linea
 .filter-count{min-width:16px;height:16px;padding:0 4px;border-radius:8px;background:var(--green);color:#fff;font-size:10px;line-height:16px;text-align:center}
 .filter-sheet{max-height:82vh}
 .filter-form label{margin-top:10px}
+.filter-form input[type="date"]{min-width:0;width:100%}
 .filter-form .modal-actions{margin-top:18px}
 
 /* 固定头部，仅卡片列表滚动：资产台账 / 统计报表 */
@@ -283,6 +294,10 @@ select{background-image:linear-gradient(45deg,transparent 50%,#8c968f 50%),linea
 .kind-option.income .kind-symbol{background:#e3f0e8;color:var(--green)}
 .kind-option b{font-size:16px}
 .kind-option small{font-size:11px;color:var(--muted)}
+.kind-import-options{margin-top:10px}
+.kind-option.import-option{min-height:106px;justify-content:center}
+.kind-option.import-option .kind-symbol{background:#e8f0ec;color:var(--green)}
+.kind-option.import-option b{font-size:13px;line-height:1.35;text-align:center}
 .tx-tabs{display:grid;grid-template-columns:1fr 1fr;grid-gap:5px;gap:5px;padding:4px;margin:2px 0 4px;border-radius:10px;background:#eef2ee}
 .tx-tab{height:38px;border:0;border-radius:8px;background:transparent;color:#6d7a73;font-size:13px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:5px;padding:0}
 .tx-tab.active{background:#fff;color:var(--green);box-shadow:0 2px 6px rgba(31,43,37,.12)}
@@ -351,3 +366,11 @@ select{background-image:linear-gradient(45deg,transparent 50%,#8c968f 50%),linea
 .tx-attach-view-row{width:100%;text-align:left}
 .tx-attach-view-arrow{color:#9aa49e;font-size:16px;line-height:1;flex:none}
 .tx-attach-view-empty{padding:18px 0;text-align:center;font-size:12px;color:#a2aba5}
+
+/* ---------- 账单导入 / 待设置余额 ---------- */
+.import-actions{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
+.import-actions .primary-btn,.import-actions .secondary-btn{flex:1;min-width:120px;padding:10px 12px}
+.bill-import-result{margin-top:12px;padding:10px 12px;border-radius:10px;background:#f5f8f5;border:1px solid var(--line);font-size:12px;line-height:1.8;color:#5d6862;word-break:break-word}
+.bill-import-result b{color:var(--ink)}
+.bill-import-tip{margin-top:4px;color:var(--gold);font-size:11px}
+.asset-pending-balance{color:var(--gold)!important;font-size:12px!important;white-space:nowrap}

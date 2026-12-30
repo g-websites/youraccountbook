@@ -1,6 +1,6 @@
 # 只为你记账 · PC 端（pc-app）
 
-用 **Go + Wails v2 + SQLite** 实现的 Windows 桌面端应用，当前版本 **2.2.1**。前端与接口口径由 1.0（Python / FastAPI / pywebview）迁移而来，业务数据结构保持一致，可继续打开旧版 `account.db`。
+用 **Go + Wails v2 + SQLite** 实现的 Windows 桌面端应用，当前版本 **2.3.0**。前端与接口口径由 1.0（Python / FastAPI / pywebview）迁移而来，业务数据结构保持一致，可继续打开旧版 `account.db`。
 
 ## 1. 技术栈与架构
 
@@ -27,7 +27,7 @@ pc-app/
 ├── build.ps1              # 打包脚本（debug / release 通道与版本号管理）
 ├── build/                 # 图标与构建产物 build/bin/只为你记账-<channel>-<version>.exe
 ├── frontend/
-│   ├── index.html         # 主页面（版本标签 v2.2.1，app.js 以 ES Module 加载）
+│   ├── index.html         # 主页面（版本标签 v2.3.0，app.js 以 ES Module 加载）
 │   ├── static/            # CSS / JS / 图标
 │   └── wailsjs/           # wails build 生成的绑定与 runtime
 └── internal/
@@ -62,14 +62,14 @@ pc-app/
 ## 3. 功能与页面
 
 - 侧栏模块：**概览、账户管理、资产台账、资产流水、明细账本、统计报表、设置**（7 个）。
-- 设置页栏目顺序：**软件授权 → 移动端同步 → 账本归档 → 桌面行为（开机自启）→ 数据恢复 → 账单导入**。
+- 设置页栏目顺序：**软件授权 → 移动端同步 → 账本归档 → 桌面行为（开机自启）→ 数据恢复**；支付宝 / 微信账单导入入口位于「明细账本」工具栏「记一笔」左侧与左侧栏「记一笔」上方。
 - 概览与统计报表均包含「收支渠道统计 / 收支分类统计」两个 Tab，`/api/stats` 返回 `categories`、`income_categories`、`channels`、`expense_channels`、`income_channels`。
 - 前端已移除 AI 记账入口按钮与计划管理 / 业务配置 / AI 助手页面入口；对应后端路由与数据表保留。
 - 统计口径与业务规则：银行家舍入 `round2`；转账 / 还款本金不进明细，手续费记支出；余额调整与流水撤销前缀；统计空月份补零；导出工作簿六个 sheet（明细导出保持「日期、类型、分类、渠道、金额、备注」六列）；恢复旧库时保留当前库新结构。
 - **记账时间与明细交互**：记账时间精确到时分秒，日期与时间合并为一个时间选择器；补记历史时间时按该时间重新计算之后的资产流水。明细右键菜单仅保留「详情」，打开与编辑页面相同的只读表单（标题「明细详情」，不能修改、保存、删除，附件仍可打开）；归档只读窗口中明细操作列显示文字「详情」。
-- **账本归档**：在设置页先点击「立即归档」，仅通过 `VACUUM INTO` 生成 `data/archives/account-from-开始时间-to-结束时间.db` 并通过 SQLite 校验，当前账本不变；待初始化状态持久化在 `app_settings.archive_pending`。归档版本在独立只读窗口打开（新进程 `--archive-view <path>`，窗口标题标明只读），主窗口当前账本不受影响。用户确认归档版本正常后手动点击「立即初始化」并二次确认，才会清空当前明细与资产流水、保留资产余额并写入「初始余额」流水，且不可回滚；初始化后手机端可通过「从 PC 端初始化」与当前状态保持一致。相关接口：`POST /api/archive`、`POST /api/archive/initialize`、`GET /api/archive/state`。
+- **账本归档**：在设置页先点击「立即归档」，仅通过 `VACUUM INTO` 生成 `data/archives/account-from-开始时间-to-结束时间.db` 并通过 SQLite 校验，当前账本不变；待初始化状态持久化在 `app_settings.archive_pending`。归档版本在独立只读窗口打开（新进程 `--archive-view <path>`，窗口标题标明只读），主窗口当前账本不受影响。用户确认归档版本正常后手动点击「立即初始化」并二次确认，才会清空当前明细与资产流水、保留资产余额（同步更新期初基准，不写入初始余额流水），且不可回滚；初始化后手机端可通过「从 PC 端初始化」与当前状态保持一致。相关接口：`POST /api/archive`、`POST /api/archive/initialize`、`GET /api/archive/state`。
 - **明细附件**：记一笔 / 修改记录的弹窗支持一次选择多个图片、PDF 等文件作为附件（点击已上传附件可用系统默认程序打开，可移除）；单个文件上限 20MB，每笔最多 20 个附件，转账不挂附件。附件元数据存于 `transaction_attachments` 表（含 `sync_uuid` 同步标识），文件存于 `data/attachments/`；删除单条附件或删除明细时同步清理磁盘文件；删除明细、从移动端初始化快照也会清理对应附件。相关接口：`GET /api/transactions/{id}/attachments`、`POST /api/transactions/{id}/attachments`（`{"paths":[...]}`）、`DELETE /api/attachments/{id}`；Wails 绑定：`PickAttachmentFiles`、`AddTransactionAttachments`、`OpenAttachment`。附件元数据随所属明细的同步记录一起同步，二进制通过 `POST /sync/attachments/upload` 与 `GET /sync/attachments/download?uuid=...` 传输。
-- **账单导入**：设置页提供「支付宝账单导入」与「微信账单导入」两个入口，当前已实现支付宝交易明细 CSV（GBK/GB18030、UTF-8）导入，微信入口暂为占位提示。列映射：交易时间 → 日期 + 时分秒；交易分类 → 分类；收/支 → 类型；金额 → 金额；收/付款方式 → 资产账户（截取 `&` 之前部分，`账户余额` 与 `余额宝` 统一归为 `支付宝账户余额`）；交易订单号存入 `transactions.external_order_no` 唯一索引并用于去重；交易对方 + 商品说明 → 备注。导入时自动创建不存在的资产账户，新账户保持「待设置余额」状态（`assets.balance_pending = 1`）；用户稍后在资产台账编辑并填写当前余额时，按「当前余额 - 全部明细净变动 - 其他保留流水净变动」倒推期初余额，再重建完整资产流水，最终余额与输入值一致。`不计收支` 默认按支出导入（小荷包消费等），退款成功与余额宝收益发放按收入导入，`余额宝-自动转入` 作为同账户内部划转跳过。相关接口：`POST /api/import/alipay`（`{"path":"..."}`）；Wails 绑定：`ImportAlipayBill`。
+- **账单导入**：明细账本工具栏「记一笔」左侧与左侧栏「记一笔」上方提供「支付宝账单导入」与「微信账单导入」两个入口，导入结果通过弹窗展示；当前已实现支付宝交易明细 CSV（GBK/GB18030、UTF-8）导入，微信入口暂为占位提示。列映射：交易时间 → 日期 + 时分秒；交易分类 → 分类；收/支 → 类型；金额 → 金额；收/付款方式 → 资产账户（截取 `&` 之前部分，`账户余额` 与 `余额宝` 统一归为 `支付宝账户余额`）；交易订单号存入 `transactions.external_order_no` 唯一索引并用于去重；交易对方 + 商品说明 → 备注。导入时自动创建不存在的资产账户，新账户保持「待设置余额」状态（`assets.balance_pending = 1`）；用户稍后在资产台账编辑并填写当前余额时，按「当前余额 - 全部明细净变动 - 其他保留流水净变动」倒推期初基准，再重建完整资产流水，最终余额与输入值一致。资产流水不单独记录「登记资产初始余额」「手动调整余额」：创建资产、填写待设置余额、归档初始化及手动修改资产余额都只更新期初基准，手动修改余额产生的差额会让历史每条流水的前后余额同步平移。`不计收支` 默认按支出导入（小荷包消费等），退款成功与余额宝收益发放按收入导入，`余额宝-自动转入` 作为同账户内部划转跳过。相关接口：`POST /api/import/alipay`（`{"path":"..."}`）；Wails 绑定：`ImportAlipayBill`。
 
 ## 4. 离线软件授权
 
@@ -102,7 +102,7 @@ wails build             # 生成绑定、嵌入前端并打包（产物 build\bi
 
 # 推荐：使用打包脚本（禁止 wails build -clean，会清空 build\bin 下的运行期数据）
 .\build.ps1             # 开发版本：只为你记账-debug-<版本>.exe
-.\build.ps1 -Bump       # 开发迭代：版本号末位 +1（2.2.1 -> 2.2.2），同步 wails.json 与 index.html 后构建
+.\build.ps1 -Bump       # 开发迭代：版本号末位 +1（2.3.0 -> 2.3.1），同步 wails.json 与 index.html 后构建
 ```
 
 ### 打包版本规范
