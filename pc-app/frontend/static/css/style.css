@@ -34,6 +34,14 @@ main{overflow:auto;background:var(--cream)}.topbar{height:106px;padding:25px 38p
 .restore-row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
 .restore-row input[type=file]{flex:1;min-width:220px;height:40px;border:1px dashed var(--line);border-radius:7px;padding:6px 10px;font-size:12px;color:var(--muted);background:#fafbf9}
 
+/* Bill import panel */
+.bill-import-panel{margin-top:16px}
+.bill-import-row{align-items:center}
+.bill-import-result{margin-top:14px;padding:12px 14px;border:1px solid var(--line);border-radius:8px;background:#fafbf9;color:#58665f;font-size:12px;line-height:1.8}
+.bill-import-result b{color:var(--ink);font-weight:600}
+.bill-import-tip{margin-top:6px;color:var(--gold);font-size:11px}
+.asset-pending-balance{color:var(--gold);font-size:12px!important;font-weight:600;white-space:nowrap}
+
 .sync-panel{margin-top:16px}
 .sync-detail{margin-top:14px}
 .sync-info{display:flex;flex-wrap:wrap;gap:12px 24px;padding:14px;background:#fafbf9;border:1px solid var(--line);border-radius:8px}
@@ -284,6 +292,6 @@ textarea.license-code:focus{border-color:#9fc0ad;box-shadow:0 0 0 3px rgba(71,10
 .archive-item-info{min-width:0;display:flex;flex-direction:column;gap:4px}
 .archive-item-info b{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .archive-item-info small{font-size:10px;color:#9aa49e}
-body.archive-mode .sidebar-add,body.archive-mode #addBtn,body.archive-mode #addAssetBtn,body.archive-mode #addAccountBtn,body.archive-mode .row-actions button:not(.view),body.archive-mode .asset-actions,body.archive-mode #restoreBtn,body.archive-mode #restoreFile,body.archive-mode .sync-panel,body.archive-mode .desktop-settings-panel,body.archive-mode .restore-panel,body.archive-mode .archive-panel,body.archive-mode #archiveBtn{display:none!important}
+body.archive-mode .sidebar-add,body.archive-mode #addBtn,body.archive-mode #addAssetBtn,body.archive-mode #addAccountBtn,body.archive-mode .row-actions button:not(.view),body.archive-mode .asset-actions,body.archive-mode #restoreBtn,body.archive-mode #restoreFile,body.archive-mode .sync-panel,body.archive-mode .desktop-settings-panel,body.archive-mode .restore-panel,body.archive-mode .bill-import-panel,body.archive-mode .archive-panel,body.archive-mode #archiveBtn{display:none!important}
 .row-actions button.view{width:auto;padding:0 10px;font-size:11px;color:var(--green);background:#edf4f0}
 #transactionForm.detail-mode input:disabled,#transactionForm.detail-mode select:disabled,#transactionForm.detail-mode textarea:disabled{background:#f7f8f6;color:#3c4a42;opacity:1;-webkit-text-fill-color:#3c4a42;cursor:default}

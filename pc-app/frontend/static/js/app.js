@@ -1,4 +1,4 @@
-import { Api, AddTransactionAttachments, ExportLedger, OpenAttachment, PickArchiveDB, PickAttachmentFiles, PickDBFile, RestoreDB } from '/wailsjs/go/main/App.js';
+import { Api, AddTransactionAttachments, ExportLedger, ImportAlipayBill, OpenAttachment, PickArchiveDB, PickAttachmentFiles, PickDBFile, RestoreDB } from '/wailsjs/go/main/App.js';
 import { EventsOn, BrowserOpenURL, Quit } from '/wailsjs/runtime/runtime.js';
 
 let expenseCategories=['购物','餐饮','交通','居住','医疗','教育','通讯','娱乐','其他'];
@@ -410,6 +410,39 @@ $('#restoreBtn').onclick=async()=>{
   }catch(e){toast(typeof e==='string'?e:(e.message||'恢复失败'))}
 };
 
+// ---------- 账单导入 ----------
+function showBillImportResult(res){
+  const box=$('#billImportResult');if(!box)return;
+  const parts=[`<div><b>文件：</b>${escapeHtml(res.file_name||'')}</div>`];
+  parts.push(`<div><b>已导入：</b>${Number(res.imported||0)} 笔（支出 ${Number(res.expense_count||0)} 笔 / 收入 ${Number(res.income_count||0)} 笔）</div>`);
+  if(Number(res.duplicate_count||0)>0)parts.push(`<div><b>重复跳过：</b>${Number(res.duplicate_count)} 笔</div>`);
+  if(Number(res.internal_count||0)>0)parts.push(`<div><b>内部划转跳过：</b>${Number(res.internal_count)} 笔</div>`);
+  if(Number(res.invalid_count||0)>0)parts.push(`<div><b>无效跳过：</b>${Number(res.invalid_count)} 笔</div>`);
+  if(Array.isArray(res.created_accounts)&&res.created_accounts.length)parts.push(`<div><b>自动创建资产账户：</b>${res.created_accounts.map(escapeHtml).join('、')}</div>`);
+  if(Array.isArray(res.existing_accounts)&&res.existing_accounts.length)parts.push(`<div><b>并入已有资产账户：</b>${res.existing_accounts.map(escapeHtml).join('、')}</div>`);
+  if(Array.isArray(res.created_accounts)&&res.created_accounts.length)parts.push('<div class="bill-import-tip">自动创建的账户余额尚未设置，请前往「资产台账」编辑对应账户并填写当前余额，系统会自动倒推期初余额并生成完整资产流水。</div>');
+  box.innerHTML=parts.join('');
+  box.hidden=false;
+}
+$('#importAlipayBtn').onclick=async()=>{
+  if(archiveState.archive_mode)return toast('归档账本为只读，不能修改数据');
+  const btn=$('#importAlipayBtn');if(btn)btn.disabled=true;
+  try{
+    const res=await ImportAlipayBill();
+    if(!res)return;
+    showBillImportResult(res);
+    toast(`支付宝账单导入完成：成功 ${res.imported} 笔`);
+    ledgerInitialized=false;
+    await refreshAssets();await loadConfig();loadOverview();await refreshStatsDateRange();
+    if($('#assetsPage').classList.contains('active'))loadAssets();
+    if($('#assetFlowsPage').classList.contains('active'))loadAssetFlows();
+    if($('#ledgerPage').classList.contains('active')){await configureLedgerTime()}
+    if($('#statsPage').classList.contains('active'))configurePeriodPicker();
+  }catch(error){toast(typeof error==='string'?error:(error.message||'支付宝账单导入失败'))}
+  finally{if(btn)btn.disabled=false}
+};
+$('#importWechatBtn').onclick=()=>toast('微信账单导入暂未开放');
+
 // ---------- 账本归档 / 归档只读查看 ----------
 function formatArchiveSize(size){
   const n=Number(size||0);
@@ -596,10 +629,10 @@ async function exportLedger(){
 }
 $('#exportBtn').onclick=exportLedger;
 
-function openAssetForm(item=null){if(archiveState.archive_mode)return toast('归档账本为只读，不能修改数据');editingAssetId=item?.id||null;const form=$('#assetForm');form.reset();$('#assetFormTitle').textContent=item?'编辑资产账户':'新增资产账户';form.elements.name.value=item?.name||'';form.elements.kind.value=item?.kind||'电子钱包';form.elements.balance.value=item?.balance||0;form.elements.note.value=item?.note||'';$('#assetModal').classList.add('open');$('#assetModal').setAttribute('aria-hidden','false')}
-async function loadAssets(){updateAssetCache(await api('/api/assets'));const total=assets.reduce((sum,item)=>sum+Number(item.balance||0),0);$('#assetTotal').textContent=money(total);$('#assetList').innerHTML=assets.length?assets.map(item=>`<article class="asset-card"><div class="asset-icon">${item.kind==='信用卡'||item.kind==='银行卡'?'卡':item.kind==='现金'?'现':item.kind==='投资账户'?'投':'账'}</div><div class="asset-info"><button type="button" class="asset-name-link" data-flow-asset="${item.id}">${escapeHtml(item.name)}</button><small>${escapeHtml(item.kind)}${item.note?' · '+escapeHtml(item.note):''}</small></div><strong>${money(item.balance)}</strong><div class="asset-actions"><button type="button" data-edit-asset="${item.id}" title="编辑">✎</button><button type="button" data-delete-asset="${item.id}" title="删除" class="delete">×</button></div></article>`).join(''):'<div class="empty-assets">暂无资产账户，请先新增微信、支付宝、银行卡等账户</div>';$$('[data-flow-asset]').forEach(button=>button.onclick=()=>openAssetFlowPage(Number(button.dataset.flowAsset)));$$('[data-edit-asset]').forEach(button=>button.onclick=()=>openAssetForm(assets.find(item=>item.id===Number(button.dataset.editAsset))));$$('[data-delete-asset]').forEach(button=>button.onclick=async()=>{const item=assets.find(asset=>asset.id===Number(button.dataset.deleteAsset));const ok=await confirmAction('确认删除资产','确认删除资产账户“'+item.name+'”吗？若该账户已有记账记录，将不能删除。','确认删除');if(!ok)return;await api('/api/assets/'+item.id,{method:'DELETE'});toast('资产账户已删除');await refreshAssets();loadAssets()})}
+function openAssetForm(item=null){if(archiveState.archive_mode)return toast('归档账本为只读，不能修改数据');editingAssetId=item?.id||null;const form=$('#assetForm');form.reset();$('#assetFormTitle').textContent=item?'编辑资产账户':'新增资产账户';form.elements.name.value=item?.name||'';form.elements.kind.value=item?.kind||'电子钱包';const balanceInput=form.elements.balance;balanceInput.value=item?.balance_pending?'':(item?.balance??0);balanceInput.placeholder=item?.balance_pending?'请输入当前账户余额':'0.00';form.elements.note.value=item?.note||'';$('#assetModal').classList.add('open');$('#assetModal').setAttribute('aria-hidden','false')}
+async function loadAssets(){updateAssetCache(await api('/api/assets'));const total=assets.reduce((sum,item)=>sum+(item.balance_pending?0:Number(item.balance||0)),0);$('#assetTotal').textContent=money(total);$('#assetList').innerHTML=assets.length?assets.map(item=>`<article class="asset-card"><div class="asset-icon">${item.kind==='信用卡'||item.kind==='银行卡'?'卡':item.kind==='现金'?'现':item.kind==='投资账户'?'投':'账'}</div><div class="asset-info"><button type="button" class="asset-name-link" data-flow-asset="${item.id}">${escapeHtml(item.name)}</button><small>${escapeHtml(item.kind)}${item.note?' · '+escapeHtml(item.note):''}${item.balance_pending?' · 请编辑填写当前余额':''}</small></div><strong class="${item.balance_pending?'asset-pending-balance':''}">${item.balance_pending?'待设置余额':money(item.balance)}</strong><div class="asset-actions"><button type="button" data-edit-asset="${item.id}" title="编辑">✎</button><button type="button" data-delete-asset="${item.id}" title="删除" class="delete">×</button></div></article>`).join(''):'<div class="empty-assets">暂无资产账户，请先新增微信、支付宝、银行卡等账户</div>';$$('[data-flow-asset]').forEach(button=>button.onclick=()=>openAssetFlowPage(Number(button.dataset.flowAsset)));$$('[data-edit-asset]').forEach(button=>button.onclick=()=>openAssetForm(assets.find(item=>item.id===Number(button.dataset.editAsset))));$$('[data-delete-asset]').forEach(button=>button.onclick=async()=>{const item=assets.find(asset=>asset.id===Number(button.dataset.deleteAsset));const ok=await confirmAction('确认删除资产','确认删除资产账户“'+item.name+'”吗？若该账户已有记账记录，将不能删除。','确认删除');if(!ok)return;await api('/api/assets/'+item.id,{method:'DELETE'});toast('资产账户已删除');await refreshAssets();loadAssets()})}
 function openAssetFlowPage(assetId){selectedAssetFlowId=assetId;location.hash='assetFlows';navigate('assetFlows')}
-async function loadAssetFlows(){updateAssetCache(await api('/api/assets'));if(!assets.length){$('#assetFlowSelect').innerHTML='<option value="">暂无资产账户</option>';$('#assetFlowName').textContent='—';$('#assetFlowBalance').textContent='¥0.00';$('#assetFlowChange').textContent='¥0.00';$('#assetFlowList').innerHTML='<tr><td colspan="5" class="empty-assets">请先在资产台账新增账户</td></tr>';return}if(!assets.some(asset=>asset.id===selectedAssetFlowId))selectedAssetFlowId=assets[0].id;$('#assetFlowSelect').innerHTML=assets.map(asset=>`<option value="${asset.id}"${asset.id===selectedAssetFlowId?' selected':''}>${escapeHtml(asset.name)}</option>`).join('');const item=assets.find(asset=>asset.id===selectedAssetFlowId);const params=new URLSearchParams();const start=$('#assetFlowStart').value,end=$('#assetFlowEnd').value;if(start)params.set('start',start);if(end)params.set('end',end);const rows=await api('/api/assets/'+selectedAssetFlowId+'/ledger'+(params.size?'?'+params:''));$('#assetFlowName').textContent=item.name;$('#assetFlowBalance').textContent=money(item.balance);const change=rows.reduce((sum,row)=>sum+Number(row.change_amount||0),0);$('#assetFlowChange').textContent=(change>=0?'':'-')+'¥'+Math.abs(change).toFixed(2);$('#assetFlowList').innerHTML=rows.length?rows.map(row=>{const value=Number(row.change_amount||0),time=String(row.created_at||'').replace('T',' ').slice(0,19);return `<tr class="asset-flow-row"><td>${escapeHtml(time)}</td><td>${escapeHtml(row.reason)}</td><td class="${value>=0?'income-money':'expense-money'}">${value>=0?'+':'-'}${Math.abs(value).toFixed(2)}</td><td>${Number(row.balance_before).toFixed(2)}</td><td>${Number(row.balance_after).toFixed(2)}</td></tr>`}).join(''):'<tr><td colspan="5" class="empty-assets">所选时间范围内暂无流水记录</td></tr>'}
+async function loadAssetFlows(){updateAssetCache(await api('/api/assets'));if(!assets.length){$('#assetFlowSelect').innerHTML='<option value="">暂无资产账户</option>';$('#assetFlowName').textContent='—';$('#assetFlowBalance').textContent='¥0.00';$('#assetFlowChange').textContent='¥0.00';$('#assetFlowList').innerHTML='<tr><td colspan="5" class="empty-assets">请先在资产台账新增账户</td></tr>';return}if(!assets.some(asset=>asset.id===selectedAssetFlowId))selectedAssetFlowId=assets[0].id;$('#assetFlowSelect').innerHTML=assets.map(asset=>`<option value="${asset.id}"${asset.id===selectedAssetFlowId?' selected':''}>${escapeHtml(asset.name)}</option>`).join('');const item=assets.find(asset=>asset.id===selectedAssetFlowId);const params=new URLSearchParams();const start=$('#assetFlowStart').value,end=$('#assetFlowEnd').value;if(start)params.set('start',start);if(end)params.set('end',end);const rows=await api('/api/assets/'+selectedAssetFlowId+'/ledger'+(params.size?'?'+params:''));$('#assetFlowName').textContent=item.name;$('#assetFlowBalance').textContent=item.balance_pending?'待设置余额':money(item.balance);const change=rows.reduce((sum,row)=>sum+Number(row.change_amount||0),0);$('#assetFlowChange').textContent=(change>=0?'':'-')+'¥'+Math.abs(change).toFixed(2);$('#assetFlowList').innerHTML=rows.length?rows.map(row=>{const value=Number(row.change_amount||0),time=String(row.created_at||'').replace('T',' ').slice(0,19);return `<tr class="asset-flow-row"><td>${escapeHtml(time)}</td><td>${escapeHtml(row.reason)}</td><td class="${value>=0?'income-money':'expense-money'}">${value>=0?'+':'-'}${Math.abs(value).toFixed(2)}</td><td>${Number(row.balance_before).toFixed(2)}</td><td>${Number(row.balance_after).toFixed(2)}</td></tr>`}).join(''):'<tr><td colspan="5" class="empty-assets">所选时间范围内暂无流水记录</td></tr>'}
 function updateAssetCache(list){assets=Array.isArray(list)?list:[];channels=assets.map(item=>item.name);const sel=$('[name="channel"]');if(sel)sel.innerHTML=channels.length?channels.map(name=>`<option>${escapeHtml(name)}</option>`).join(''):'<option value="">请先登记资产账户</option>'}
 async function refreshAssets(){updateAssetCache(await api('/api/assets'))}
 $('#assetFlowSelect').onchange=()=>{selectedAssetFlowId=Number($('#assetFlowSelect').value);loadAssetFlows()};

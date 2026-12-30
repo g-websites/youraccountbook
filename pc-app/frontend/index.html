@@ -111,6 +111,7 @@
       </article>
       <article class="panel desktop-settings-panel"><div class="panel-head"><div><p class="eyebrow">DESKTOP</p><h3>桌面行为</h3></div></div><div class="setting-row"><div><b>开机自动启动</b><small>随 Windows 登录自动运行，无需管理员权限</small></div><label class="switch"><input type="checkbox" id="optAutostart"><span class="slider"></span></label></div><div class="setting-actions"><button class="primary-btn" id="saveSystemConfig" type="button">保存桌面设置</button></div></article>
       <article class="panel restore-panel"><div class="panel-head"><div><p class="eyebrow">DATA</p><h3>数据恢复</h3></div></div><p class="restore-hint">从外部备份文件（.db）恢复数据，会覆盖当前所有记录；当前库会先自动备份为 account.db.bak.* 以防意外。</p><div class="restore-row"><input type="file" id="restoreFile" accept=".db,.sqlite,.sqlite3"><button class="primary-btn" id="restoreBtn" type="button">立即恢复</button></div></article>
+      <article class="panel bill-import-panel"><div class="panel-head"><div><p class="eyebrow">IMPORT</p><h3>账单导入</h3></div></div><p class="restore-hint">导入支付宝导出的交易明细 CSV（支持 GBK / UTF-8 编码），以交易订单号作为唯一标识，重复记录会自动跳过。导入时会自动创建未登记的资产账户，余额可稍后在「资产台账」中填写；填写当前余额后会自动倒推期初余额并生成完整资产流水。</p><div class="restore-row bill-import-row"><button class="primary-btn" id="importAlipayBtn" type="button">支付宝账单导入</button><button class="secondary-btn" id="importWechatBtn" type="button">微信账单导入</button></div><div class="bill-import-result" id="billImportResult" hidden></div></article>
     </section>
 
     <section class="page" id="accountsPage">

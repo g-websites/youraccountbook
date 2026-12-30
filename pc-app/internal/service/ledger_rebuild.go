@@ -45,13 +45,19 @@ func txLedgerRefReason(id int64, delta float64) string {
 func rebuildAssetLedger(q querier, assetID int64) error {
 	var assetName, assetCreated string
 	var assetBalance float64
-	err := q.QueryRow(`SELECT name, balance, COALESCE(created_at, '') FROM assets WHERE id = ?`, assetID).
-		Scan(&assetName, &assetBalance, &assetCreated)
+	var balancePending int
+	err := q.QueryRow(`SELECT name, balance, COALESCE(created_at, ''), COALESCE(balance_pending, 0) FROM assets WHERE id = ?`, assetID).
+		Scan(&assetName, &assetBalance, &assetCreated, &balancePending)
 	if err == sql.ErrNoRows {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	// 账单导入自动创建、尚未填写当前余额的账户：保持余额待设置状态，不生成临时流水；
+	// 用户填写余额后由 reversePendingAssetBalance 倒推期初余额并统一重建。
+	if balancePending != 0 {
+		return nil
 	}
 
 	type ledgerEvent struct {

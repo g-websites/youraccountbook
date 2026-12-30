@@ -2,6 +2,7 @@ package service
 
 import (
 	"database/sql"
+	"strings"
 	"time"
 
 	"accountbook/internal/models"
@@ -10,17 +11,19 @@ import (
 func scanAsset(row interface{ Scan(...any) error }) (*models.Asset, error) {
 	var a models.Asset
 	var note sql.NullString
-	if err := row.Scan(&a.ID, &a.Name, &a.Kind, &a.Balance, &note, &a.CreatedAt, &a.SyncUUID); err != nil {
+	var pending int
+	if err := row.Scan(&a.ID, &a.Name, &a.Kind, &a.Balance, &note, &a.CreatedAt, &a.SyncUUID, &pending); err != nil {
 		return nil, err
 	}
 	a.Note = models.NullStr(note)
+	a.BalancePending = pending != 0
 	return &a, nil
 }
 
 func assetOut(a models.Asset) models.AssetOut {
 	return models.AssetOut{
 		Name: a.Name, Kind: a.Kind, Balance: a.Balance, Note: a.Note,
-		ID: a.ID, CreatedAt: models.DBToISO(a.CreatedAt),
+		ID: a.ID, CreatedAt: models.DBToISO(a.CreatedAt), BalancePending: a.BalancePending,
 	}
 }
 
@@ -39,7 +42,7 @@ func validateAssetIn(in models.AssetIn) error {
 
 // ListAssets 对应 GET /api/assets（按类型、名称排序）。
 func (s *Service) ListAssets() ([]models.AssetOut, error) {
-	rows, err := s.DB.Query(`SELECT id, name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, '')
+	rows, err := s.DB.Query(`SELECT id, name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, ''), COALESCE(balance_pending, 0)
 		FROM assets ORDER BY kind, name`)
 	if err != nil {
 		return nil, err
@@ -191,7 +194,7 @@ func (s *Service) UpdateAsset(id int64, in models.AssetIn) (*models.AssetOut, er
 		return nil, err
 	}
 	defer tx.Rollback()
-	item, err := scanAsset(tx.QueryRow(`SELECT id, name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, '')
+	item, err := scanAsset(tx.QueryRow(`SELECT id, name, kind, balance, COALESCE(note, ''), COALESCE(created_at, ''), COALESCE(sync_uuid, ''), COALESCE(balance_pending, 0)
 		FROM assets WHERE id = ?`, id))
 	if err == sql.ErrNoRows {
 		return nil, httpErr(404, "资产不存在")
@@ -230,7 +233,14 @@ func (s *Service) UpdateAsset(id int64, in models.AssetIn) (*models.AssetOut, er
 			return nil, err
 		}
 	}
-	if oldBalance != newBalance {
+	balancePending := item.BalancePending
+	if balancePending {
+		// 账单导入自动建的账户首次填写当前余额：倒推期初余额并重建完整资产流水。
+		if err := reversePendingAssetBalance(tx, id, name, newBalance); err != nil {
+			return nil, err
+		}
+		balancePending = false
+	} else if oldBalance != newBalance {
 		if _, err := tx.Exec(`INSERT INTO asset_ledgers
 			(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -248,8 +258,80 @@ func (s *Service) UpdateAsset(id int64, in models.AssetIn) (*models.AssetOut, er
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	out := models.AssetOut{Name: in.Name, Kind: in.Kind, Balance: in.Balance, Note: in.Note, ID: id, CreatedAt: models.DBToISO(item.CreatedAt)}
+	out := models.AssetOut{Name: in.Name, Kind: in.Kind, Balance: in.Balance, Note: in.Note, ID: id, CreatedAt: models.DBToISO(item.CreatedAt), BalancePending: balancePending}
 	return &out, nil
+}
+
+// reversePendingAssetBalance 在用户为账单导入自动创建的账户填写当前余额后，
+// 用「当前余额 - 全部明细净变动 - 其他已保留流水净变动」倒推期初余额，
+// 重建初始余额流水与按记账时间排序的全部明细流水，使最终余额正好等于用户输入值。
+func reversePendingAssetBalance(q querier, assetID int64, name string, targetBalance float64) error {
+	txNet := 0.0
+	trows, err := q.Query(`SELECT kind, amount FROM transactions WHERE channel = ?`, name)
+	if err != nil {
+		return err
+	}
+	for trows.Next() {
+		var kind string
+		var amount float64
+		if err := trows.Scan(&kind, &amount); err != nil {
+			trows.Close()
+			return err
+		}
+		if kind == "income" {
+			txNet += amount
+		} else {
+			txNet -= amount
+		}
+	}
+	trows.Close()
+	if err := trows.Err(); err != nil {
+		return err
+	}
+
+	otherNet := 0.0
+	lrows, err := q.Query(`SELECT COALESCE(ref_type, ''), COALESCE(reason, ''), change_amount FROM asset_ledgers WHERE asset_id = ?`, assetID)
+	if err != nil {
+		return err
+	}
+	for lrows.Next() {
+		var refType, reason string
+		var change float64
+		if err := lrows.Scan(&refType, &reason, &change); err != nil {
+			lrows.Close()
+			return err
+		}
+		if !isTransactionLedgerRef(refType) && !strings.Contains(reason, "初始余额") {
+			otherNet += change
+		}
+	}
+	lrows.Close()
+	if err := lrows.Err(); err != nil {
+		return err
+	}
+
+	opening := round2(targetBalance - round2(txNet) - round2(otherNet))
+	var initialID int64
+	err = q.QueryRow(`SELECT id FROM asset_ledgers WHERE asset_id = ? AND COALESCE(ref_type, '') = 'asset' AND COALESCE(reason, '') LIKE '%初始余额%' ORDER BY id LIMIT 1`, assetID).Scan(&initialID)
+	if err == sql.ErrNoRows {
+		var createdAt string
+		_ = q.QueryRow(`SELECT COALESCE(created_at, '') FROM assets WHERE id = ?`, assetID).Scan(&createdAt)
+		if _, err := q.Exec(`INSERT INTO asset_ledgers
+			(asset_id, asset_name, change_amount, balance_before, balance_after, reason, ref_type, ref_id, created_at)
+			VALUES (?, ?, ?, 0, ?, '登记资产初始余额', 'asset', ?, ?)`,
+			assetID, name, opening, opening, assetID, createdAt); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	} else if _, err := q.Exec(`UPDATE asset_ledgers SET change_amount = ? WHERE id = ?`, opening, initialID); err != nil {
+		return err
+	}
+	if _, err := q.Exec(`UPDATE assets SET balance = ?, balance_pending = 0, sync_opening_balance = ?, sync_manual_delta = 0 WHERE id = ?`,
+		targetBalance, opening, assetID); err != nil {
+		return err
+	}
+	return rebuildAssetLedger(q, assetID)
 }
 
 // DeleteAsset 对应 DELETE /api/assets/{id}。

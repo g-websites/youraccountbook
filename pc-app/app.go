@@ -272,6 +272,38 @@ func (a *App) PickDBFile() (string, error) {
 	})
 }
 
+// ImportAlipayBill 选择支付宝交易明细 CSV 并导入。用户取消选择时返回 nil, nil。
+func (a *App) ImportAlipayBill() (*models.BillImportResult, error) {
+	if a.isArchiveMode() {
+		return nil, errors.New("归档账本为只读，不能修改数据")
+	}
+	ctx := a.getCtx()
+	if ctx == nil {
+		return nil, errors.New("应用尚未就绪")
+	}
+	path, err := runtime.OpenFileDialog(ctx, runtime.OpenDialogOptions{
+		Title: "选择支付宝交易明细 CSV",
+		Filters: []runtime.FileFilter{
+			{DisplayName: "支付宝账单 CSV (*.csv)", Pattern: "*.csv"},
+			{DisplayName: "所有文件 (*.*)", Pattern: "*.*"},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(path) == "" {
+		return nil, nil
+	}
+	res, err := a.svc.ImportAlipayBillFile(path)
+	if err != nil {
+		if he, ok := err.(*service.HTTPError); ok {
+			return nil, errors.New(he.Detail)
+		}
+		return nil, err
+	}
+	return res, nil
+}
+
 // PickArchiveDB 选择要查看的归档账本数据库文件。
 func (a *App) PickArchiveDB() (string, error) {
 	ctx := a.getCtx()

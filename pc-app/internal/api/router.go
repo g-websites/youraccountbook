@@ -91,6 +91,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/export/ledger", s.exportLedger)
 
+	// 账单导入
+	mux.HandleFunc("POST /api/import/alipay", s.importAlipayBill)
+
 	// 移动端同步（PC 设置页）
 	mux.HandleFunc("GET /api/sync/state", s.syncState)
 	mux.HandleFunc("POST /api/sync/toggle", s.syncToggle)
@@ -553,6 +556,22 @@ func (s *Server) restoreDB(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	service.WriteJSON(w, 200, res)
+}
+
+func (s *Server) importAlipayBill(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Path string `json:"path"`
+	}
+	if err := decodeBody(r, &in); err != nil {
+		writeErr(w, err, s.logf)
+		return
+	}
+	out, err := s.Svc.ImportAlipayBillFile(in.Path)
+	if err != nil {
+		writeErr(w, err, s.logf)
+		return
+	}
+	service.WriteJSON(w, 200, out)
 }
 
 // ---------- AI ----------

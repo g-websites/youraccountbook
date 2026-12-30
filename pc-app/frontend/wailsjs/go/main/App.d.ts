@@ -8,6 +8,8 @@ export function Api(arg1:string,arg2:string,arg3:string):Promise<string>;
 
 export function ExportLedger(arg1:string):Promise<string>;
 
+export function ImportAlipayBill():Promise<models.BillImportResult>;
+
 export function OpenArchiveWindow(arg1:string):Promise<void>;
 
 export function OpenAttachment(arg1:number):Promise<void>;

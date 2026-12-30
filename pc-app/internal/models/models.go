@@ -70,13 +70,14 @@ type SyncSnapshotAttachment struct {
 // ---------- 资产账户 ----------
 
 type Asset struct {
-	ID        int64
-	Name      string
-	Kind      string
-	Balance   float64
-	Note      string
-	CreatedAt string
-	SyncUUID  string
+	ID             int64
+	Name           string
+	Kind           string
+	Balance        float64
+	Note           string
+	CreatedAt      string
+	SyncUUID       string
+	BalancePending bool
 }
 
 type AssetIn struct {
@@ -87,12 +88,13 @@ type AssetIn struct {
 }
 
 type AssetOut struct {
-	Name      string  `json:"name"`
-	Kind      string  `json:"kind"`
-	Balance   float64 `json:"balance"`
-	Note      string  `json:"note"`
-	ID        int64   `json:"id"`
-	CreatedAt string  `json:"created_at"`
+	Name           string  `json:"name"`
+	Kind           string  `json:"kind"`
+	Balance        float64 `json:"balance"`
+	Note           string  `json:"note"`
+	ID             int64   `json:"id"`
+	CreatedAt      string  `json:"created_at"`
+	BalancePending bool    `json:"balance_pending"`
 }
 
 type AssetLedger struct {
@@ -356,4 +358,20 @@ type SyncResultOut struct {
 type RestoreResult struct {
 	OK     bool   `json:"ok"`
 	Backup string `json:"backup"`
+}
+
+// ---------- 账单导入 ----------
+
+type BillImportResult struct {
+	Provider         string   `json:"provider"`
+	FileName         string   `json:"file_name"`
+	Total            int      `json:"total"`
+	Imported         int      `json:"imported"`
+	ExpenseCount     int      `json:"expense_count"`
+	IncomeCount      int      `json:"income_count"`
+	DuplicateCount   int      `json:"duplicate_count"`
+	InternalCount    int      `json:"internal_count"`
+	InvalidCount     int      `json:"invalid_count"`
+	CreatedAccounts  []string `json:"created_accounts"`
+	ExistingAccounts []string `json:"existing_accounts"`
 }

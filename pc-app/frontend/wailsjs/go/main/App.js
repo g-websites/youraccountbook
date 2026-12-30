@@ -14,6 +14,10 @@ export function ExportLedger(arg1) {
   return window['go']['main']['App']['ExportLedger'](arg1);
 }
 
+export function ImportAlipayBill() {
+  return window['go']['main']['App']['ImportAlipayBill']();
+}
+
 export function OpenArchiveWindow(arg1) {
   return window['go']['main']['App']['OpenArchiveWindow'](arg1);
 }

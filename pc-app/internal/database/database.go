@@ -112,6 +112,7 @@ var Tables = []TableDef{
 			{"id", "INTEGER"}, {"name", "VARCHAR(50)"}, {"kind", "VARCHAR(30)"},
 			{"balance", "FLOAT"}, {"note", "VARCHAR(300)"}, {"created_at", "DATETIME"},
 			{"sync_uuid", "VARCHAR(36)"}, {"sync_opening_balance", "FLOAT"}, {"sync_manual_delta", "FLOAT"},
+			{"balance_pending", "INTEGER NOT NULL DEFAULT 0"},
 		},
 		CreateSQL: `CREATE TABLE IF NOT EXISTS assets (
 	id INTEGER NOT NULL, 
@@ -123,6 +124,7 @@ var Tables = []TableDef{
 	sync_uuid VARCHAR(36), 
 	sync_opening_balance FLOAT, 
 	sync_manual_delta FLOAT NOT NULL DEFAULT 0,
+	balance_pending INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (id)
 )`,
 		Indexes: []string{
@@ -305,6 +307,7 @@ var Tables = []TableDef{
 			{"id", "INTEGER"}, {"kind", "VARCHAR(10)"}, {"category", "VARCHAR(30)"},
 			{"channel", "VARCHAR(30)"}, {"amount", "FLOAT"}, {"note", "VARCHAR(300)"},
 			{"date", "VARCHAR(10)"}, {"time", "VARCHAR(8)"}, {"created_at", "DATETIME"}, {"sync_uuid", "VARCHAR(36)"}, {"sync_derived", "INTEGER"},
+			{"external_order_no", "VARCHAR(64)"},
 		},
 		CreateSQL: `CREATE TABLE IF NOT EXISTS transactions (
 	id INTEGER NOT NULL, 
@@ -318,11 +321,13 @@ var Tables = []TableDef{
 	created_at DATETIME, 
 	sync_uuid VARCHAR(36), 
 	sync_derived INTEGER NOT NULL DEFAULT 0,
+	external_order_no VARCHAR(64),
 	PRIMARY KEY (id)
 )`,
 		Indexes: []string{
 			`CREATE INDEX IF NOT EXISTS ix_transactions_id ON transactions (id)`,
 			`CREATE INDEX IF NOT EXISTS ix_transactions_sync_uuid ON transactions (sync_uuid)`,
+			`CREATE UNIQUE INDEX IF NOT EXISTS ux_transactions_external_order_no ON transactions (external_order_no) WHERE external_order_no IS NOT NULL AND external_order_no != ''`,
 		},
 	},
 }
